@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "autodev-maxxing",
+  "displayName": "autodev-maxxing",
+  "version": "1.0.0",
+  "description": "Run a fully autonomous Claude Code session in a disposable Azure Container Instance: clone, plan, implement test-first, open a PR, self-delete. Designed for runs nobody is watching.",
+  "author": {
+    "name": "andrewcchoi"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/andrewcchoi/autodev-maxxing",
+  "keywords": [
+    "autonomous",
+    "unattended",
+    "azure",
+    "container-instances",
+    "aci",
+    "agent",
+    "overnight",
+    "tdd",
+    "maxxing"
+  ]
+}

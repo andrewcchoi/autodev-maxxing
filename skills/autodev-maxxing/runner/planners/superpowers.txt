@@ -1,0 +1,18 @@
+Plan in two passes, using the superpowers skills that are installed and available:
+
+1. superpowers:brainstorming — settle the approach. Its interview has ALREADY HAPPENED: the GOAL,
+   ACCEPTANCE CRITERIA and SCOPE above are the answers a human gave before this container started.
+   So do not ask questions, and do not pause for confirmation between design sections — there is
+   nobody to answer, and a question asked here is silence until the stall watchdog kills the run.
+   Read the repo you just cloned, propose 2-3 approaches to yourself, pick one, and record in two or
+   three sentences why you picked it and what you rejected. Skip the skill's worktree step (this run
+   is already on its own branch) and its docs/plans/ design-document step — the issue is the design
+   document of record, and a plan file would be an untracked artefact nobody reads.
+
+2. superpowers:writing-plans — decompose the chosen approach into 3-10 atomic tasks, each small
+   enough to land in one commit. Keep its bite-sized test-first granularity (write the failing test,
+   watch it fail, implement, watch it pass, commit); that granularity is what EXECUTE consumes. Write
+   the result into the issue instead of a plan file.
+
+Where either skill disagrees with these instructions, these instructions win: they are written for a
+container with no human in it, which is not the setting either skill assumes.

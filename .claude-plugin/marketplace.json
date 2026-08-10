@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
+  "name": "autodev-maxxing",
+  "version": "1.0.0",
+  "description": "Marketplace hosting the autodev-maxxing plugin.",
+  "owner": {
+    "name": "andrewcchoi"
+  },
+  "plugins": [
+    {
+      "name": "autodev-maxxing",
+      "source": "./",
+      "category": "development"
+    }
+  ]
+}

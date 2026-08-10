@@ -1,0 +1,8 @@
+# Run state written by the launcher — specs contain repo names and run ids, never secrets,
+# but they are per-machine and worthless to anyone else.
+.autodev/
+runs/
+
+# Build contexts assembled by the image recipe
+build/
+*.log

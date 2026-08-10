@@ -1,0 +1,23 @@
+{
+  "$comment": [
+    "Settings passed to every claude invocation in the runner via --settings.",
+    "Note the runner must NOT use --bare: bare mode skips hooks, and the PostToolUse hook is how",
+    "status and the stall watchdog's progress signal get produced. Losing hooks would make a wedged",
+    "run indistinguishable from a quiet one."
+  ],
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          { "type": "command", "command": "/opt/autodev/hooks/record-event.sh", "timeout": 5 }
+        ]
+      }
+    ]
+  },
+  "env": {
+    "DISABLE_AUTOUPDATER": "1",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+  },
+  "includeCoAuthoredBy": true
+}

@@ -1,0 +1,3 @@
+# Plugin directories under /opt/autodev/plugins this planner requires, one per line.
+# The entrypoint turns each into a --plugin-dir and hard-fails at BOOTSTRAP if one is absent.
+superpowers

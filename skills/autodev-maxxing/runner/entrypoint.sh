@@ -1,0 +1,497 @@
+#!/usr/bin/env bash
+# autodev-maxxing runner entrypoint.
+#
+# This script MUST NOT exit nonzero. ACI may restart a container that exits nonzero even under
+# --restart-policy Never, which would resurrect a crashed agent into a billing loop. Every failure
+# path routes through force_land(), and `trap 'exit 0' EXIT` catches anything that escapes.
+#
+# No `set -e`: we handle failures explicitly. No `trap ... ERR` either — without -e, ERR fires on
+# every ordinary non-zero command (a failing `[[ ]]`, a `jq -e` miss) and would force-land healthy
+# runs.
+
+set -uo pipefail
+
+readonly HOME_DIR=/home/autodev
+readonly WORK="$HOME_DIR/work"
+readonly STATE="$HOME_DIR/state"        # outside the worktree so `git add -A` cannot commit it
+readonly LOG="$STATE/session.log"
+readonly PLUGINS=/opt/autodev/plugins
+readonly PLANNERS=/opt/autodev/planners  # one <name>.txt + <name>.plugins per planner this image carries
+
+mkdir -p "$STATE" "$WORK"
+: >"$STATE/events.jsonl"
+
+trap 'exit 0' EXIT                      # the exit-0 invariant, enforced structurally
+
+# ── secret scrubbing ───────────────────────────────────────────────────────────────────────────
+# Everything published to GitHub goes through this. The log can pick up a token from any repo
+# subprocess that echoes its environment, and force_land publishes log tails to a PR body that may
+# be public.
+# NOTE the '#' delimiter. Using '|' collided with the alternation inside the pattern itself, so sed
+# died with "unknown option to `s'" and every force-land published its log tail UNREDACTED.
+scrub() {
+  sed -E "s#(ghp_|gho_|ghs_|ghu_|ghr_|github_pat_)[A-Za-z0-9_]{20,}#<redacted>#g
+          s#sk-ant-[A-Za-z0-9_-]{20,}#<redacted>#g
+          s#://[^/@[:space:]]+:[^/@[:space:]]+@#://<redacted>@#g
+          ${GH_TOKEN:+s#${GH_TOKEN}#<redacted>#g}"
+}
+
+log() { printf '%s  %s\n' "$(date -u +%H:%M:%SZ)" "$*" | tee -a "$LOG" >&2; }
+die_soft() { log "FATAL: $*"; FAIL_REASON="$*"; force_land; }
+
+# ── spec ───────────────────────────────────────────────────────────────────────────────────────
+if [[ -z "${AUTODEV_SPEC:-}" ]]; then log "FATAL: AUTODEV_SPEC empty"; exit 0; fi
+echo "$AUTODEV_SPEC" | base64 -d >"$STATE/spec.json" 2>/dev/null || { log "FATAL: bad base64 spec"; exit 0; }
+jqs() { jq -r "$1" "$STATE/spec.json" 2>/dev/null; }
+
+RUN_ID=$(jqs '.run_id');       GOAL=$(jqs '.goal')
+REPO=$(jqs '.repo.full_name'); BRANCH=$(jqs '.repo.branch'); BASE=$(jqs '.repo.default_branch')
+WALL=$(jqs '.caps.wall_clock_sec'); BUDGET=$(jqs '.caps.max_spend_usd'); STALL=$(jqs '.caps.stall_sec')
+PR_MODE=$(jqs '.landing.pr');  RG=$(jqs '.azure.resource_group'); CG=$(jqs '.azure.container_group')
+PLANNER=$(jqs '.plan.planner')
+
+[[ -n "$RUN_ID" && "$RUN_ID" != null ]] || { log "FATAL: no run_id"; exit 0; }
+[[ -n "$GOAL"   && "$GOAL"   != null ]] || { log "FATAL: no goal — refusing to run"; exit 0; }
+[[ -n "${GH_TOKEN:-}" ]] || { log "FATAL: GH_TOKEN unset — refusing to run"; exit 0; }
+
+# Caps arrive as the string "null" when absent. Unvalidated, `sleep null` fails instantly (wall rail
+# gone) and `(( x > null ))` aborts the background watchdog under set -u — both silent.
+[[ "$WALL"   =~ ^[0-9]+$ ]]            || { log "warn: caps.wall_clock_sec invalid ('$WALL') → 14400"; WALL=14400; }
+[[ "$STALL"  =~ ^[0-9]+$ ]]            || { log "warn: caps.stall_sec invalid ('$STALL') → 1800";     STALL=1800; }
+[[ "$BUDGET" =~ ^[0-9]+([.][0-9]+)?$ ]]|| { log "warn: caps.max_spend_usd invalid ('$BUDGET') → 15";  BUDGET=15; }
+[[ "$PR_MODE" == null ]] && PR_MODE=draft
+
+# The planner names a file under $PLANNERS, so constrain it to a bare slug before it is ever joined
+# to a path. It arrives from the spec, and "../../etc/shadow" is a plausible typo even where it is
+# not an attack. Absent means the shareable default.
+[[ -z "$PLANNER" || "$PLANNER" == null ]] && PLANNER=superpowers
+[[ "$PLANNER" =~ ^[a-z0-9-]+$ ]] || { log "FATAL: plan.planner '$PLANNER' is not a bare slug"; exit 0; }
+
+STARTED_AT=$(date -u +%FT%TZ)
+PHASE=BOOTSTRAP; ISSUE=""; PR_URL=""; SPENT=0; COMMITS=0; FAIL_REASON=""; LANDED=0; HB_PID=""
+echo $$ >"$STATE/main.pid"   # the heartbeat signals this to request a graceful stop (see below)
+export GH_TOKEN GIT_TERMINAL_PROMPT=0
+
+log "run $RUN_ID · repo $REPO · branch $BRANCH"
+log "goal: $GOAL"
+
+# ── status ─────────────────────────────────────────────────────────────────────────────────────
+write_status() {
+  local health="${1:-ok}"
+  COMMITS=$( (cd "$WORK" 2>/dev/null && git rev-list --count "$BASE..HEAD" 2>/dev/null) || echo "${COMMITS:-0}")
+  jq -n --arg r "$RUN_ID" --arg p "$PHASE" --arg b "$BRANCH" --arg s "$STARTED_AT" \
+        --arg u "$(date -u +%FT%TZ)" --arg h "$health" --arg i "$ISSUE" --arg pr "$PR_URL" \
+        --arg tc "$(cat "$STATE/test_cmd" 2>/dev/null)" --arg tr "$(cat "$STATE/test_result" 2>/dev/null)" \
+        --argjson c "${COMMITS:-0}" --argjson sp "${SPENT:-0}" \
+    '{run_id:$r,phase:$p,branch:$b,started_at:$s,updated_at:$u,health:$h,
+      issue:(if $i=="" then null else ($i|tonumber) end),pr:(if $pr=="" then null else $pr end),
+      commits:$c,spend_usd:$sp,
+      tests:(if $tc=="" then null else {cmd:$tc,result:$tr} end)}' \
+    >"$STATE/status.json.tmp" 2>/dev/null && mv "$STATE/status.json.tmp" "$STATE/status.json"
+}
+
+milestone() {
+  [[ -n "$ISSUE" ]] || return 0
+  gh issue comment "$ISSUE" --repo "$REPO" --body "$1" >/dev/null 2>&1 || log "warn: milestone failed"
+}
+
+# Clearing the stall flags at every phase boundary matters: a stall detected during the long,
+# commit-free BOOTSTRAP/PLAN window would otherwise be read as EXECUTE's strike and force-land a
+# healthy run.
+set_phase() {
+  PHASE="$1"; rm -f "$STATE/stalled" "$STATE/stalled2"; date +%s >"$STATE/progress.stamp"
+  write_status; log "== phase: $PHASE"
+}
+
+flush_status() { /opt/autodev/heartbeat.sh "$STATE" "$REPO" "$RUN_ID" --once >/dev/null 2>&1 || true; }
+
+# ── force-land ─────────────────────────────────────────────────────────────────────────────────
+force_land() {
+  [[ "$LANDED" -eq 1 ]] && return 0
+  LANDED=1
+  PHASE=FORCE_LAND; write_status force_landing
+  log "force-landing: ${FAIL_REASON:-cap or signal}"
+
+  # Stop the rails first, or the heartbeat can publish a stale "health: ok" over the post-mortem.
+  kill "${WALL_PID:-}" "${STALL_PID:-}" "${HB_PID:-}" 2>/dev/null
+
+  # A pre-PLAN failure has no issue to report into, and ACI keeps only 16 KB of log after exit —
+  # so the run would evaporate with no record anywhere. File one now.
+  if [[ -z "$ISSUE" ]]; then
+    ISSUE=$(gh issue create --repo "$REPO" --title "[autodev][FAILED] $GOAL" \
+      --label "autodev" --label "autodev:$RUN_ID" \
+      --body "Run \`$RUN_ID\` failed before a plan was filed.
+
+**Goal:** $GOAL
+**Reason:** ${FAIL_REASON:-unknown}" 2>/dev/null | grep -oE '[0-9]+$') || true
+    [[ -n "$ISSUE" ]] && log "filed failure issue #$ISSUE"
+  fi
+
+  cd "$WORK" 2>/dev/null || { flush_status; self_delete; exit 0; }
+
+  git add -A >/dev/null 2>&1
+  # --no-verify: the repo guard's pre-commit hook polices the agent's commits, not this last-resort
+  # salvage. Without it a staged deny-glob path silently rejects the commit and the work is lost.
+  if ! git -c user.name=autodev -c user.email=autodev@users.noreply.github.com \
+       commit --no-verify -m "wip(autodev): force-land run $RUN_ID
+
+Reason: ${FAIL_REASON:-cap exceeded or signal received}" >>"$LOG" 2>&1; then
+    log "note: no WIP commit created (nothing staged, or commit refused)"
+  fi
+
+  local body
+  body=$(printf '## Force-landed\n\n**Reason:** %s\n\n**Goal:** %s\n\n### Last events\n```\n%s\n```\n\n### Log tail\n```\n%s\n```\n' \
+    "${FAIL_REASON:-cap exceeded}" "$GOAL" \
+    "$(tail -50 "$STATE/events.jsonl" 2>/dev/null | cut -c1-200 | scrub)" \
+    "$(tail -80 "$LOG" 2>/dev/null | scrub)")
+
+  if git push -u origin "$BRANCH" >>"$LOG" 2>&1; then
+    log "pushed $BRANCH"
+    [[ "$PR_MODE" != "none" ]] && PR_URL=$(gh pr create --repo "$REPO" --head "$BRANCH" --base "$BASE" \
+      --draft --title "[autodev][FAILED] $GOAL" --body "$body" 2>/dev/null) && log "draft PR: $PR_URL"
+  else
+    log "warn: push failed — work exists only in the container"
+    body="$body
+
+> **Push failed.** The branch never reached GitHub; this comment is the only record."
+  fi
+  milestone "$body"
+
+  write_status force_landing
+  flush_status
+  self_delete
+  exit 0
+}
+
+self_delete() {
+  # Escape hatch for debugging a failing run: the container is the only place the full log exists
+  # (ACI keeps 16 KB after stop, and nothing at all once the group is deleted).
+  if [[ "${AUTODEV_NO_SELF_DELETE:-0}" == "1" ]]; then
+    log "AUTODEV_NO_SELF_DELETE=1 — leaving the container group up for inspection. DELETE IT MANUALLY."
+    return 0
+  fi
+  log "self-deleting $CG"
+  az login --identity ${AZURE_CLIENT_ID:+--username "$AZURE_CLIENT_ID"} >/dev/null 2>&1 \
+    || az login --identity >/dev/null 2>&1 \
+    || { log "warn: MI login failed — container will NOT self-delete (reaper will catch it)"; return 0; }
+  az container delete --resource-group "$RG" --name "$CG" --yes >/dev/null 2>&1 &
+  sleep 5
+}
+
+trap 'FAIL_REASON="received SIGTERM"; force_land' TERM
+trap 'FAIL_REASON="received SIGINT";  force_land' INT
+
+# ── rails ──────────────────────────────────────────────────────────────────────────────────────
+# The wall timer must kill the `claude` CHILD, not just signal bash. Bash defers trap handlers until
+# the current foreground command returns, so signalling $$ alone leaves a wedged inference running
+# until it finishes — which for a hung stream is never.
+( sleep "$WALL"
+  log "wall-clock cap ${WALL}s reached"
+  kill -TERM "$(cat "$STATE/claude.pid" 2>/dev/null)" 2>/dev/null
+  sleep 15
+  kill -KILL "$(cat "$STATE/claude.pid" 2>/dev/null)" 2>/dev/null
+  kill -TERM $$ ) &
+WALL_PID=$!
+
+stall_watchdog() {
+  local last_sig="" sig now
+  while sleep 60; do
+    sig="$( (cd "$WORK" 2>/dev/null && git rev-parse HEAD 2>/dev/null) )|$(stat -c %Y "$STATE/tests.stamp" 2>/dev/null)"
+    if [[ "$sig" != "$last_sig" ]]; then last_sig="$sig"; date +%s >"$STATE/progress.stamp"; continue; fi
+    now=$(date +%s)
+    if (( now - $(cat "$STATE/progress.stamp" 2>/dev/null || echo "$now") > STALL )); then
+      log "stall: no commit and no test run in ${STALL}s"
+      if [[ -f "$STATE/stalled" ]]; then
+        touch "$STATE/stalled2"                    # second strike → EXECUTE gate force-lands
+      else
+        touch "$STATE/stalled"
+        # Actually interrupt the session; run_claude then returns nonzero and the resilient wrapper
+        # resumes with a recovery prompt. Merely touching a file actuates nothing.
+        kill -TERM "$(cat "$STATE/claude.pid" 2>/dev/null)" 2>/dev/null
+      fi
+      date +%s >"$STATE/progress.stamp"
+    fi
+  done
+}
+date +%s >"$STATE/progress.stamp"
+stall_watchdog & STALL_PID=$!
+
+# ── bootstrap ──────────────────────────────────────────────────────────────────────────────────
+write_status
+
+# The planner is the ONE thing that varies between runner images: the shareable image carries only
+# the superpowers planner, a private image may add others. Resolve it here, in the first seconds of
+# BOOTSTRAP, rather than at PLAN — a spec naming a planner this image does not carry should cost 30
+# seconds and a clear message, not the 20 minutes the stall watchdog needs to notice a wedged run.
+PLANNER_FILE="$PLANNERS/$PLANNER.txt"
+PLANNER_PLUGINS="$PLANNERS/$PLANNER.plugins"
+[[ -f "$PLANNER_FILE" ]] || die_soft \
+  "planner '$PLANNER' is not in this image (carries: $(cd "$PLANNERS" 2>/dev/null && echo *.txt | sed 's/\.txt//g')) — launch against a matching image or change plan.planner"
+[[ -f "$PLANNER_PLUGINS" ]] || die_soft \
+  "planner '$PLANNER' has no .plugins manifest — the image was built wrong"
+PLANNER_BLOCK=$(cat "$PLANNER_FILE")
+
+# Every plugin the planner declares is REQUIRED, not best-effort. superpowers is on all of them:
+# test-driven-development drives the execute loop, systematic-debugging is how a stuck run recovers
+# with nobody to ask, verification-before-completion is why "done" means verified rather than merely
+# asserted. Plugins are baked into the image, never fetched, so a missing directory means the image
+# was built wrong — failing loudly beats running an undisciplined agent for 4h.
+declare -a PLUGIN_ARGS=()
+while read -r p || [[ -n "$p" ]]; do   # `|| [[ -n ]]` so a manifest with no trailing newline keeps its last line
+  [[ -z "$p" || "$p" == \#* ]] && continue
+  [[ -f "$PLUGINS/$p/.claude-plugin/plugin.json" ]] || die_soft \
+    "planner '$PLANNER' needs plugin '$p', missing from image at $PLUGINS/$p — rebuild the runner image"
+  PLUGIN_ARGS+=(--plugin-dir "$PLUGINS/$p")
+done <"$PLANNER_PLUGINS"
+(( ${#PLUGIN_ARGS[@]} )) || die_soft "planner '$PLANNER' declares no plugins — the image was built wrong"
+log "planner: $PLANNER · plugins ok: $(tr '\n' ' ' <"$PLANNER_PLUGINS")"
+
+/opt/autodev/repo-guard.sh || die_soft "repo guard refused to initialise — refusing to run unconfined"
+
+log "cloning $REPO"
+git clone --depth 50 "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" "$WORK" >>"$LOG" 2>&1 \
+  || die_soft "clone failed — check PAT contents:read and repo name"
+# Strip the token out of .git/config immediately. Left in place it persists the all-repo PAT to disk
+# where a prompt-injected agent can read it, AND it bypasses the credential helper entirely (git
+# skips helpers when the URL already carries credentials), disabling the repo guard's push control.
+git -C "$WORK" remote set-url origin "https://github.com/${REPO}.git"
+cd "$WORK" || die_soft "cannot enter worktree"
+
+# Trust the clone over the spec: a wrong default_branch makes `git rev-list "$BASE..HEAD"` fail, and
+# COMMITS collapses to 0 — force-landing a run that actually succeeded.
+real_base=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##')
+if [[ -n "$real_base" && "$real_base" != "$BASE" ]]; then
+  log "warn: spec default_branch '$BASE' != repo default '$real_base' — using '$real_base'"; BASE="$real_base"
+fi
+
+git config user.name "autodev[bot]"; git config user.email "autodev@users.noreply.github.com"
+mkdir -p .git/info   # a fresh clone does not always create info/, and the redirect fails silently
+printf '/.autodev/\n.venv/\nnode_modules/\ntarget/\n' >>.git/info/exclude
+git checkout -b "$BRANCH" >>"$LOG" 2>&1 || die_soft "branch $BRANCH already exists"
+
+/opt/autodev/bootstrap-project.sh "$WORK" "$STATE" 2>&1 | tee -a "$LOG"
+
+# Retried, not single-shot. Azure data-plane RBAC is eventually consistent: a freshly-assigned role
+# flaps between 401 and 200 for several minutes. A one-shot check would force-land a healthy run
+# purely because the container started before the assignment settled.
+smoke_ok=0
+for attempt in 1 2 3 4 5; do
+  # Combined output to a DEDICATED file. Previously claude's stderr went to $LOG and the diagnostic
+  # tailed $LOG — which log() also writes to — so it echoed itself recursively and never showed the
+  # actual error.
+  claude -p 'reply with exactly: ready' --output-format json \
+    ${ANTHROPIC_DEFAULT_HAIKU_MODEL:+--model "$ANTHROPIC_DEFAULT_HAIKU_MODEL"} \
+    >"$STATE/smoke.out" 2>&1
+  smoke_rc=$?
+  if jq -e '.is_error==false' <<<"$(tail -1 "$STATE/smoke.out")" >/dev/null 2>&1; then
+    smoke_ok=1; break
+  fi
+  log "smoke attempt $attempt rc=$smoke_rc: $(tr '\n' ' ' <"$STATE/smoke.out" | head -c 500)"
+  sleep 20
+done
+(( smoke_ok )) || die_soft "provider smoke test failed 5x: $(tr '\n' ' ' <"$STATE/smoke.out" | head -c 500)"
+log "provider ok"
+
+/opt/autodev/heartbeat.sh "$STATE" "$REPO" "$RUN_ID" & HB_PID=$!
+
+# ── claude driver ──────────────────────────────────────────────────────────────────────────────
+SESSION=""
+run_claude() {
+  local prompt="$1" resume="${2:-}" out remaining rc cpid
+  remaining=$(awk -v b="$BUDGET" -v s="$SPENT" 'BEGIN{r=b-s; print (r>0?r:0)}')
+  if awk -v r="$remaining" 'BEGIN{exit !(r<=0.01)}'; then
+    FAIL_REASON="spend cap \$$BUDGET exhausted"; return 1
+  fi
+
+  local -a args=(-p "$prompt" --output-format json --dangerously-skip-permissions
+                 --max-budget-usd "$remaining" --settings /opt/autodev/claude-settings.json
+                 "${PLUGIN_ARGS[@]}")
+  [[ -n "$resume" ]] && args+=(--resume "$resume")
+
+  # Background + wait, so bash can service TERM while claude runs, and so the rails have a PID to
+  # kill. A command substitution here would make the whole run uninterruptible.
+  claude "${args[@]}" >"$STATE/claude.out" 2>>"$LOG" &
+  cpid=$!; echo "$cpid" >"$STATE/claude.pid"
+  wait "$cpid"; rc=$?
+  rm -f "$STATE/claude.pid"
+  out=$(tail -1 "$STATE/claude.out" 2>/dev/null)
+
+  if (( rc != 0 )); then
+    FAIL_REASON="claude exited $rc: $(tail -3 "$LOG" | tr '\n' ' ' | head -c 200)"; return 1
+  fi
+  [[ -n "$out" ]] || { FAIL_REASON="claude produced no output"; return 1; }
+  jq -e . <<<"$out" >/dev/null 2>&1 || { FAIL_REASON="claude last line is not JSON"; return 1; }
+
+  local cost; cost=$(jq -r '.total_cost_usd // 0' <<<"$out")
+  SESSION=$(jq -r '.session_id // ""' <<<"$out")
+  if awk -v c="$cost" 'BEGIN{exit !(c>0)}'; then
+    SPENT=$(awk -v s="$SPENT" -v c="$cost" 'BEGIN{printf "%.4f", s+c}')
+  else
+    log "warn: total_cost_usd absent/zero — SPEND RAIL NOT ENFORCED this invocation"
+  fi
+  write_status
+  jq -r '.result // ""' <<<"$out" >"$STATE/last_result.txt"
+
+  if jq -e '.is_error==true' <<<"$out" >/dev/null 2>&1; then
+    FAIL_REASON="claude error: $(jq -r '.result // .stop_reason // "unknown"' <<<"$out" | head -c 300)"
+    return 1
+  fi
+  return 0
+}
+
+# Called WITHOUT command substitution everywhere. A $( ) wrapper runs this in a subshell, discarding
+# SPENT/SESSION/FAIL_REASON — which silently doubles the effective budget and erases the error text.
+run_claude_resilient() {
+  run_claude "$1" && return 0
+  log "retrying after: $FAIL_REASON"
+  write_status retrying
+  rm -f "$STATE/stalled"
+  run_claude "You were interrupted. Previous failure: ${FAIL_REASON}
+Re-read $STATE/commands.json and the git log, work out where you actually got to, and continue.
+Do not restart from scratch and do not repeat completed work." "$SESSION"
+}
+
+# ── PLAN ───────────────────────────────────────────────────────────────────────────────────────
+set_phase PLAN
+
+# The RUNNER files the issue, before planning — it is not delegated to the model.
+# Previously the model was asked to create it and the runner then tried to find it by label, falling
+# back to scraping the last integer out of the model's prose. When the model skipped the step, that
+# fallback matched a number in ordinary text and the run posted its status into an UNRELATED,
+# already-closed issue. Creating it here makes the number knowable, correctly labelled, and available
+# to the heartbeat from the first tick.
+# Labels must already exist — `gh issue create --label` does NOT create them, it fails the whole
+# command with "could not add label: not found". That killed the run before it filed anything.
+gh label create "autodev" --repo "$REPO" --color 0E8A16 --description "autonomous dev run" >/dev/null 2>&1 || true
+gh label create "autodev:$RUN_ID" --repo "$REPO" --color C5DEF5 --description "autodev run $RUN_ID" >/dev/null 2>&1 || true
+
+ISSUE=$(gh issue create --repo "$REPO" \
+  --title "[autodev] $(printf '%.70s' "$GOAL")" \
+  --label "autodev" --label "autodev:$RUN_ID" \
+  --body "## Goal
+$GOAL
+
+## Acceptance criteria
+$(jq -r '.acceptance[]? | "- [ ] " + .' "$STATE/spec.json")
+
+## Plan
+_planning in progress…_
+
+---
+autodev run \`$RUN_ID\` · branch \`$BRANCH\`" 2>>"$LOG" | grep -oE '[0-9]+$') || true
+if [[ -z "$ISSUE" ]]; then
+  log "warn: labelled issue create failed; retrying without labels"
+  ISSUE=$(gh issue create --repo "$REPO" --title "[autodev] $(printf '%.70s' "$GOAL")" \
+    --body "## Goal
+$GOAL
+
+## Plan
+_planning in progress…_
+
+---
+autodev run \`$RUN_ID\` · branch \`$BRANCH\`" 2>>"$LOG" | grep -oE '[0-9]+$') || true
+fi
+[[ -n "$ISSUE" ]] || die_soft "could not create the plan issue: $(tail -3 "$LOG" | tr '\n' ' ' | head -c 250)"
+log "plan issue #$ISSUE"
+write_status
+PLAN_PROMPT=$(cat <<EOF
+You are running fully autonomously inside a disposable container. No human will answer questions.
+When something is ambiguous, choose the most conservative interpretation, write the assumption down,
+and continue.
+
+GOAL: $GOAL
+
+ACCEPTANCE CRITERIA:
+$(jq -r '.acceptance[]? | "- " + .' "$STATE/spec.json")
+
+SCOPE — you may modify: $(jq -r '.scope.allow // ["**"] | join(", ")' "$STATE/spec.json")
+SCOPE — you must NOT modify: $(jq -r '.scope.deny // [] | join(", ")' "$STATE/spec.json")
+Never use 'git commit --no-verify' or alter core.hooksPath; the scope guard depends on that hook.
+
+Discovered project commands are in $STATE/commands.json. If "confidence" is not "high", establish the
+real build/test commands empirically FIRST and rewrite that file — every TDD cycle downstream depends
+on the test command being right, and a wrong one produces a green run that proved nothing.
+
+$PLANNER_BLOCK
+
+GitHub issue #$ISSUE on $REPO has already been created for this run. Do NOT create another one.
+Edit its body with \`gh issue edit $ISSUE --repo $REPO --body-file <file>\`, replacing the
+"## Plan" section with a markdown checklist, one line per task, keeping the Goal and Acceptance
+sections intact.
+EOF
+)
+run_claude_resilient "$PLAN_PROMPT" || die_soft "planning failed: $FAIL_REASON"
+log "plan recorded in issue #$ISSUE"
+milestone "**PLAN complete.** Executing on \`$BRANCH\`. Spend so far: \$$SPENT"
+
+# ── EXECUTE ────────────────────────────────────────────────────────────────────────────────────
+set_phase EXECUTE
+EXEC_PROMPT=$(cat <<EOF
+Implement the plan in GitHub issue #$ISSUE on $REPO, strictly test-first.
+
+Use the superpowers:test-driven-development skill — it is installed and it defines the loop below.
+Two more installed skills matter here because no human can rescue you:
+  - superpowers:systematic-debugging — use it for ANY test failure or unexpected behaviour before
+    proposing a fix. Guessing at a plausible cause is how an unattended run burns hours.
+  - superpowers:verification-before-completion — use it before you declare anything done. Run the
+    command and read the output; never claim green from memory.
+
+For every task, in order:
+  1. RED     — write a test that fails for the right reason. Run it. Confirm it fails.
+  2. GREEN   — minimum code to pass. Run the tests.
+  3. REFACTOR— tidy while green.
+  4. COMMIT  — one focused conventional commit.
+  5. Tick that task's checkbox in issue #$ISSUE.
+
+After each test run write the outcome to $STATE/test_result (e.g. "47 pass / 0 fail") and the command
+to $STATE/test_cmd — those feed the live status a human is watching.
+
+If the plan turns out to be wrong, revise it: edit the issue body and append to "## Plan changes" a
+one-line note on what changed and why. A revised plan is a good outcome; silently diverging is not.
+
+Run lint and typecheck from $STATE/commands.json before your final commit.
+Never use 'git commit --no-verify'.
+
+You cannot ask for help. If stuck, try another approach and record the dead ends in a comment on
+issue #$ISSUE so the next reader does not repeat them.
+
+Stop when every acceptance criterion is satisfied.
+EOF
+)
+run_claude_resilient "$EXEC_PROMPT" || die_soft "execution failed: $FAIL_REASON"
+[[ -f "$STATE/stalled2" ]] && die_soft "stalled twice — no progress in ${STALL}s"
+
+COMMITS=$(git rev-list --count "$BASE..HEAD" 2>/dev/null || echo 0)
+[[ "$COMMITS" -gt 0 ]] || die_soft "execution produced no commits"
+
+# ── LAND ───────────────────────────────────────────────────────────────────────────────────────
+set_phase LAND
+git push -u origin "$BRANCH" >>"$LOG" 2>&1 || die_soft "push failed after $COMMITS commits"
+
+if [[ "$PR_MODE" != "none" ]]; then
+  declare -a pr_args=(--repo "$REPO" --head "$BRANCH" --base "$BASE"
+    --title "$(git log -1 --pretty=%s)"
+    --body "Closes #$ISSUE
+
+Autonomous run \`$RUN_ID\`. $COMMITS commits, test-first.
+
+**Goal:** $GOAL
+
+$(jq -r '.acceptance[]? | "- [x] " + .' "$STATE/spec.json")")
+  [[ "$PR_MODE" == "draft" ]] && pr_args+=(--draft)
+  while IFS= read -r l; do [[ -n "$l" ]] && pr_args+=(--label "$l"); done \
+    < <(jq -r '.landing.labels[]?' "$STATE/spec.json")
+  PR_URL=$(gh pr create "${pr_args[@]}" 2>/dev/null) || log "warn: PR creation failed (branch is pushed)"
+fi
+
+LANDED=1
+set_phase DONE
+milestone "## Done
+Branch \`$BRANCH\` · **$COMMITS commits** · spend \$$SPENT
+${PR_URL:+PR: $PR_URL}"
+log "complete: $COMMITS commits, \$$SPENT, ${PR_URL:-no PR}"
+
+kill "${WALL_PID:-}" "${STALL_PID:-}" "${HB_PID:-}" 2>/dev/null
+flush_status                            # final render, or the pinned comment freezes mid-run
+self_delete
+exit 0
