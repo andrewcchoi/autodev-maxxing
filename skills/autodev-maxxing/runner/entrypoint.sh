@@ -118,19 +118,22 @@ force_land() {
   # A pre-PLAN failure has no issue to report into, and ACI keeps only 16 KB of log after exit —
   # so the run would evaporate with no record anywhere. File one now.
   if [[ -z "$ISSUE" ]]; then
+    # The reason can carry log output (the smoke test's reply, a log tail), so it is scrubbed
+    # like every other log text that leaves the container.
+    local reason; reason=$(printf '%s' "${FAIL_REASON:-unknown}" | scrub)
     ISSUE=$(gh issue create --repo "$REPO" --title "[autodev][FAILED] $GOAL" \
       --label "autodev" --label "autodev:$RUN_ID" \
       --body "Run \`$RUN_ID\` failed before a plan was filed.
 
 **Goal:** $GOAL
-**Reason:** ${FAIL_REASON:-unknown}" 2>/dev/null | grep -oE '[0-9]+$') || true
+**Reason:** $reason" 2>/dev/null | grep -oE '[0-9]+$') || true
     # `--label` fails the whole create when a label doesn't exist in the repo, which would leave
     # this failure with no record at all. Without labels the laptop still finds it by title.
     [[ -n "$ISSUE" ]] || ISSUE=$(gh issue create --repo "$REPO" \
       --title "[autodev][FAILED] $(printf '%.70s' "$GOAL")" \
       --body "Run \`$RUN_ID\` (label \`autodev:$RUN_ID\` missing in this repo) failed before a plan was filed.
 
-**Reason:** ${FAIL_REASON:-unknown}" 2>/dev/null | grep -oE '[0-9]+$') || true
+**Reason:** $reason" 2>/dev/null | grep -oE '[0-9]+$') || true
     [[ -n "$ISSUE" ]] && log "filed failure issue #$ISSUE"
   fi
 
