@@ -124,6 +124,13 @@ force_land() {
 
 **Goal:** $GOAL
 **Reason:** ${FAIL_REASON:-unknown}" 2>/dev/null | grep -oE '[0-9]+$') || true
+    # `--label` fails the whole create when a label doesn't exist in the repo, which would leave
+    # this failure with no record at all. Without labels the laptop still finds it by title.
+    [[ -n "$ISSUE" ]] || ISSUE=$(gh issue create --repo "$REPO" \
+      --title "[autodev][FAILED] $(printf '%.70s' "$GOAL")" \
+      --body "Run \`$RUN_ID\` (label \`autodev:$RUN_ID\` missing in this repo) failed before a plan was filed.
+
+**Reason:** ${FAIL_REASON:-unknown}" 2>/dev/null | grep -oE '[0-9]+$') || true
     [[ -n "$ISSUE" ]] && log "filed failure issue #$ISSUE"
   fi
 
@@ -249,18 +256,31 @@ log "planner: $PLANNER · plugins ok: $(tr '\n' ' ' <"$PLANNER_PLUGINS")"
 /opt/autodev/repo-guard.sh || die_soft "repo guard refused to initialise — refusing to run unconfined"
 
 log "cloning $REPO"
-git clone --depth 50 "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" "$WORK" >>"$LOG" 2>&1 \
-  || die_soft "clone failed — check PAT contents:read and repo name"
+# Start from the spec's base branch, which need not be the GitHub default: a repo whose work flows
+# feature -> dev -> ... -> main keeps `main` far behind, and branching from it hands the agent a
+# near-empty tree. Only when that branch doesn't exist does the clone fall back to the default.
+CLONE_URL="https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
+if [[ -n "$BASE" && "$BASE" != "null" ]] \
+   && git clone --depth 50 --branch "$BASE" "$CLONE_URL" "$WORK" >>"$LOG" 2>&1; then
+  BASE_FROM_SPEC=1
+else
+  log "warn: could not clone spec base branch '$BASE' — falling back to the repo default"
+  rm -rf "$WORK"; BASE_FROM_SPEC=0
+  git clone --depth 50 "$CLONE_URL" "$WORK" >>"$LOG" 2>&1 \
+    || die_soft "clone failed — check PAT contents:read and repo name"
+fi
+unset CLONE_URL
 # Strip the token out of .git/config immediately. Left in place it persists the all-repo PAT to disk
 # where a prompt-injected agent can read it, AND it bypasses the credential helper entirely (git
 # skips helpers when the URL already carries credentials), disabling the repo guard's push control.
 git -C "$WORK" remote set-url origin "https://github.com/${REPO}.git"
 cd "$WORK" || die_soft "cannot enter worktree"
 
-# Trust the clone over the spec: a wrong default_branch makes `git rev-list "$BASE..HEAD"` fail, and
-# COMMITS collapses to 0 — force-landing a run that actually succeeded.
+# After a fallback clone, trust the clone over the spec: a wrong default_branch makes
+# `git rev-list "$BASE..HEAD"` fail, and COMMITS collapses to 0 — force-landing a run that actually
+# succeeded. A clone of the spec's own branch already has $BASE checked out, so it keeps it.
 real_base=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##')
-if [[ -n "$real_base" && "$real_base" != "$BASE" ]]; then
+if [[ "$BASE_FROM_SPEC" -eq 0 && -n "$real_base" && "$real_base" != "$BASE" ]]; then
   log "warn: spec default_branch '$BASE' != repo default '$real_base' — using '$real_base'"; BASE="$real_base"
 fi
 
