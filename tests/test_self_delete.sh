@@ -3,7 +3,7 @@
 source "$(dirname "$0")/lib.sh"
 mk_stubs
 EP="$RUNNER/entrypoint.sh"
-FNS=$(extract_fn "$EP" scrub log jqs upload_transcripts post_trace self_delete)
+FNS=$(extract_fn "$EP" scrub_expr scrub log jqs upload_transcripts post_trace self_delete)
 for f in scrub log jqs upload_transcripts post_trace self_delete; do
   assert_true "extracted $f" grep -q "^$f() *{" <<<"$FNS"
 done
@@ -22,6 +22,9 @@ new_case() {
   export CLAUDE_CONFIG_DIR="$C/cfg"
   echo '{"run_id":"abc123","azure":{"resource_group":"rg","container_group":"cg-1"}}' >"$STATE/spec.json"
   eval "$FNS"
+  # The real delete is backgrounded; wait for it so counting the stub log cannot race it.
+  eval "$(declare -f self_delete | sed '1s/^self_delete/_self_delete/')"
+  self_delete() { _self_delete "$@"; local r=$?; wait; return "$r"; }
 }
 comments() { find "$C" -maxdepth 1 -name 'comment.*' | wc -l; }
 deleted()  { grep -c '^az container delete' "$STUB_LOG"; }
@@ -93,6 +96,70 @@ first_comment() { cat "$C/comment.1" 2>/dev/null; }
   printf '#!/bin/sh\necho "## Trace"\necho "leak %s"\n' "$GH_TOKEN" >"$C/leak.sh"; chmod +x "$C/leak.sh"; TRACE_SH="$C/leak.sh"
   self_delete
   assert_not_contains "trace body is scrubbed before posting" "$(first_comment)" "$GH_TOKEN"
+)
+
+# ── optional transcripts upload ──────────────────────────────────────────────────────────────
+TRANSCRIPTS='{"account":"stacct","container":"autodev-transcripts"}'
+with_transcripts() {  # spec field + a small transcript tree carrying planted secrets
+  jq --argjson t "$1" '.azure.transcripts=$t' "$STATE/spec.json" >"$STATE/s" && mv "$STATE/s" "$STATE/spec.json"
+  mkdir -p "$CLAUDE_CONFIG_DIR/projects/-w/s1/subagents"
+  PLANT="ghp_$(printf 'k%.0s' {1..36})"
+  echo "{\"type\":\"user\",\"message\":{\"content\":\"$PLANT\"}}" >"$CLAUDE_CONFIG_DIR/projects/-w/s1.jsonl"
+  echo '{"type":"assistant","message":{"model":"m","content":[]}}' >"$CLAUDE_CONFIG_DIR/projects/-w/s1/subagents/agent-a1.jsonl"
+  echo '{"kind":"Bash"}' >"$STATE/events.jsonl"
+  echo "token $GH_TOKEN here" >>"$LOG"
+  echo '{"total_cost_usd":1}' >"$STATE/claude-101500-rc0.out"
+}
+
+( new_case tx_absent
+  self_delete
+  assert_eq "transcripts absent: no az storage call" 0 "$(grep -c '^az storage' "$STUB_LOG")"
+  assert_not_contains "transcripts absent: no note" "$(first_comment)" "Transcripts upload:"
+  assert_eq "transcripts absent: still deleted" 1 "$(deleted)"
+)
+( new_case tx_upload
+  export GH_TOKEN="tok$(printf 'w%.0s' {1..30})"
+  with_transcripts "$TRANSCRIPTS"
+  self_delete
+  assert_contains "upload: as the MI, to <run_id>/transcripts.tar.gz" "$(grep '^az storage' "$STUB_LOG")" \
+    "az storage blob upload --auth-mode login --account-name stacct --container-name autodev-transcripts --name abc123/transcripts.tar.gz"
+  assert_true "upload: login happened before the upload" test "$(grep -n '^az login' "$STUB_LOG" | head -1 | cut -d: -f1)" -lt "$(grep -n '^az storage' "$STUB_LOG" | cut -d: -f1)"
+  listing=$(tar -tzf "$C/uploaded.tar.gz" 2>/dev/null)
+  assert_contains "tarball has the main transcript" "$listing" "projects/-w/s1.jsonl"
+  assert_contains "tarball has the subagent transcript" "$listing" "projects/-w/s1/subagents/agent-a1.jsonl"
+  assert_contains "tarball has events.jsonl" "$listing" "events.jsonl"
+  assert_contains "tarball has session.log" "$listing" "session.log"
+  assert_contains "tarball has claude-*.out" "$listing" "claude-101500-rc0.out"
+  mkdir -p "$C/un" && tar -xzf "$C/uploaded.tar.gz" -C "$C/un" 2>/dev/null
+  assert_eq "tarball: planted ghp_ token redacted" "" "$(grep -rl "$PLANT" "$C/un")"
+  assert_eq "tarball: GH_TOKEN redacted" "" "$(grep -rl "$GH_TOKEN" "$C/un")"
+  assert_true "originals are left unredacted (redaction is on a copy)" grep -q "$PLANT" "$CLAUDE_CONFIG_DIR/projects/-w/s1.jsonl"
+  assert_contains "upload: trace notes where the transcripts went" "$(first_comment)" "abc123/transcripts.tar.gz"
+  assert_eq "upload: still deleted" 1 "$(deleted)"
+)
+( new_case tx_upload_fails
+  export AZ_FAIL_UPLOAD=1
+  with_transcripts "$TRANSCRIPTS"
+  self_delete; rc=$?
+  assert_eq "upload fails: rc 0" 0 "$rc"
+  assert_contains "upload fails: warn logged" "$(cat "$LOG")" "warn: transcripts upload failed"
+  assert_contains "upload fails: trace says so" "$(first_comment)" "upload FAILED"
+  assert_eq "upload fails: still deleted" 1 "$(deleted)"
+)
+( new_case tx_bad_name
+  with_transcripts '{"account":"Bad_Name","container":"c1c"}'
+  self_delete
+  assert_eq "bad account: no az storage call" 0 "$(grep -c '^az storage' "$STUB_LOG")"
+  assert_contains "bad account: warn logged" "$(cat "$LOG")" "warn:"
+  assert_contains "bad account: trace notes it" "$(first_comment)" "not uploaded"
+  assert_eq "bad account: still deleted" 1 "$(deleted)"
+)
+( new_case tx_no_login
+  export AZ_FAIL_LOGIN=1
+  with_transcripts "$TRANSCRIPTS"
+  self_delete
+  assert_eq "no MI login: no az storage call" 0 "$(grep -c '^az storage' "$STUB_LOG")"
+  assert_contains "no MI login: trace notes the skip" "$(first_comment)" "skipped"
 )
 
 # Every path that ends the run reaches self_delete.

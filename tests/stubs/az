@@ -1,8 +1,23 @@
 #!/usr/bin/env bash
-# Stub az: logs argv; behaviour is chosen by AZ_FAIL_* env vars so tests can drive failure paths.
+# Stub az: logs argv; behaviour is chosen by AZ_* env vars so tests can drive failure paths.
 printf '%s\n' "az $*" >>"${STUB_LOG:-/dev/null}"
-case "$1 ${2:-}" in
-  "login --identity") [[ "${AZ_FAIL_LOGIN:-0}" == 1 ]] && exit 1; exit 0 ;;
-  "container delete") exit 0 ;;
+arg() {  # value following flag $1 in the remaining args
+  local f=$1; shift
+  while (( $# )); do [[ "$1" == "$f" ]] && { printf '%s' "${2:-}"; return; }; shift; done
+}
+case "$1 ${2:-} ${3:-}" in
+  "login --identity"*) [[ "${AZ_FAIL_LOGIN:-0}" == 1 ]] && exit 1; exit 0 ;;
+  "container delete"*) exit 0 ;;
+  "container logs"*)
+    [[ "${AZ_FAIL_LOGS:-0}" == 1 ]] && { echo "UnicodeEncodeError: 'charmap' codec can't encode character '\u26a0'" >&2; exit 1; }
+    printf '%s\n' "${AZ_LOGS_OUT:-}"; exit 0 ;;
+  "storage blob upload")
+    [[ "${AZ_FAIL_UPLOAD:-0}" == 1 ]] && { echo "ERROR: AuthorizationPermissionMismatch" >&2; exit 1; }
+    cp "$(arg --file "$@")" "${STUB_LOG%/*}/uploaded.tar.gz"; exit 0 ;;
+  "storage blob download")
+    [[ "${AZ_FAIL_DOWNLOAD:-0}" == 1 ]] && { echo "ERROR: BlobNotFound" >&2; exit 1; }
+    cp "$AZ_DOWNLOAD_SRC" "$(arg --file "$@")"; exit 0 ;;
+  "account get-access-token"*) printf '%s\n' "${AZ_TOKEN:-stub-token}"; exit 0 ;;
+  "role assignment list") printf '%s\n' "${AZ_ROLES:-}"; exit 0 ;;
 esac
 exit 0

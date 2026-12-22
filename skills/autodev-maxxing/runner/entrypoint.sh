@@ -34,12 +34,13 @@ trap 'exit 0' EXIT                      # the exit-0 invariant, enforced structu
 # be public.
 # NOTE the '#' delimiter. Using '|' collided with the alternation inside the pattern itself, so sed
 # died with "unknown option to `s'" and every force-land published its log tail UNREDACTED.
-scrub() {
-  sed -E "s#(ghp_|gho_|ghs_|ghu_|ghr_|github_pat_)[A-Za-z0-9_]{20,}#<redacted>#g
-          s#sk-ant-[A-Za-z0-9_-]{20,}#<redacted>#g
-          s#://[^/@[:space:]]+:[^/@[:space:]]+@#://<redacted>@#g
-          ${GH_TOKEN:+s#${GH_TOKEN}#<redacted>#g}"
+scrub_expr() {
+  printf '%s' "s#(ghp_|gho_|ghs_|ghu_|ghr_|github_pat_)[A-Za-z0-9_]{20,}#<redacted>#g
+s#sk-ant-[A-Za-z0-9_-]{20,}#<redacted>#g
+s#://[^/@[:space:]]+:[^/@[:space:]]+@#://<redacted>@#g
+${GH_TOKEN:+s#${GH_TOKEN}#<redacted>#g}"
 }
+scrub() { sed -E "$(scrub_expr)"; }
 
 log() { printf '%s  %s\n' "$(date -u +%H:%M:%SZ)" "$*" | tee -a "$LOG" >&2; }
 die_soft() { log "FATAL: $*"; FAIL_REASON="$*"; force_land; }
@@ -179,9 +180,43 @@ Reason: ${FAIL_REASON:-cap exceeded or signal received}" >>"$LOG" 2>&1; then
   exit 0
 }
 
-# Optional upload of the full transcripts; filled in by the transcripts feature. Prints a one-line
-# note for the trace and always returns 0.
-upload_transcripts() { return 0; }
+# Optional: uploads the full transcripts, which the trace only summarises, as one tar.gz to the
+# blob container named in spec azure.transcripts, as the run's managed identity. Absent field = no
+# upload. Prints a one-line note for the trace; every failure is a warning, never a failed run.
+upload_transcripts() {
+  local mi_ok=${1:-0} acct cont tmp blob
+  acct=$(jqs '.azure.transcripts.account // empty'); cont=$(jqs '.azure.transcripts.container // empty')
+  [[ -n "$acct$cont" ]] || return 0
+  # Both land in az argv; Azure's own naming rules double as an injection guard.
+  if ! [[ "$acct" =~ ^[a-z0-9]{3,24}$ && "$cont" =~ ^[a-z0-9][a-z0-9-]{2,62}$ ]]; then
+    log "warn: azure.transcripts account/container names are invalid — transcripts not uploaded"
+    echo "**Transcripts upload:** not uploaded — azure.transcripts in the spec has an invalid account or container name."
+    return 0
+  fi
+  if (( ! mi_ok )); then
+    log "warn: MI login failed — transcripts upload skipped"
+    echo "**Transcripts upload:** skipped — managed identity login failed."
+    return 0
+  fi
+  tmp=$(mktemp -d) || { log "warn: mktemp failed — transcripts not uploaded"; echo "**Transcripts upload:** FAILED (no temp dir)."; return 0; }
+  mkdir -p "$tmp/t"
+  cp -r "${CLAUDE_CONFIG_DIR:-/home/autodev/.claude}/projects" "$tmp/t/" 2>/dev/null
+  cp "$STATE/events.jsonl" "$STATE/session.log" "$STATE"/claude-*.out "$tmp/t/" 2>/dev/null
+  # Redact a copy: transcripts hold every command and tool result, tokens included.
+  find "$tmp/t" -type f -exec sed -E -i "$(scrub_expr)" {} + 2>/dev/null
+  blob="$RUN_ID/transcripts.tar.gz"
+  if tar -czf "$tmp/transcripts.tar.gz" -C "$tmp/t" . 2>>"$LOG" \
+     && timeout 300 az storage blob upload --auth-mode login --account-name "$acct" --container-name "$cont" \
+          --name "$blob" --file "$tmp/transcripts.tar.gz" --overwrite --only-show-errors >>"$LOG" 2>&1; then
+    log "transcripts uploaded to $acct/$cont/$blob"
+    echo "**Transcripts upload:** \`$acct/$cont/$blob\` — fetch with \`scripts/transcripts.sh --spec <spec.json>\`."
+  else
+    log "warn: transcripts upload failed (needs Storage Blob Data Contributor on $acct/$cont)"
+    echo "**Transcripts upload:** upload FAILED — see the container log."
+  fi
+  rm -rf "$tmp"
+  return 0
+}
 
 # Posts the "## Trace" comment at most once. Best-effort by design: it runs on the way to the delete,
 # so every failure is a log line and a fallback body, never a reason to stop.
