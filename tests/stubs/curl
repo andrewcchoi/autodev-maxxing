@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# Stub curl: logs argv and prints $CURL_OUT.
+# Stub curl: logs argv and the mode of any @file header argument, then prints $CURL_OUT.
 printf '%s\n' "curl $*" >>"${STUB_LOG:-/dev/null}"
+for a in "$@"; do
+  [[ "$a" == @* && -f "${a#@}" ]] && echo "curl-header-file mode=$(stat -c %a "${a#@}") $(cat "${a#@}")" >>"${STUB_LOG%/*}/curl-headers"
+done
 printf '%s\n' "${CURL_OUT:-}"
 exit "${CURL_RC:-0}"
