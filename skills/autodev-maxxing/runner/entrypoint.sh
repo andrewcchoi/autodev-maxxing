@@ -17,9 +17,35 @@ readonly STATE="$HOME_DIR/state"        # outside the worktree so `git add -A` c
 readonly LOG="$STATE/session.log"
 readonly PLUGINS=/opt/autodev/plugins
 readonly PLANNERS=/opt/autodev/planners  # one <name>.txt + <name>.plugins per planner this image carries
+readonly TRACE_SH=/opt/autodev/trace.sh TRACE_TIMEOUT=120
+readonly DELETE_WAIT=5                  # lets `az container delete` get its request out before we exit
+
+# One runner per container. Everything the agent runs inherits this container, and a copy of this
+# script started from inside a run (a test that eval'd it, run a9af34, 2026-12-21) emptied the live
+# run's event log, force-landed it and got as far as self-deleting it. So before anything touches
+# $STATE: if main.pid names a live entrypoint that isn't us, leave quietly. Checked against the
+# process's command line, so a stale pid reused by something else doesn't block a restart.
+already_running() {
+  local other
+  other=$(cat "$1/main.pid" 2>/dev/null) || return 1
+  [[ "$other" =~ ^[0-9]+$ && "$other" != "$$" ]] || return 1
+  kill -0 "$other" 2>/dev/null || return 1
+  # Not `tr | grep -q`: under pipefail, grep -q exiting early can fail the pipe and let a copy through.
+  grep -q 'entrypoint\.sh' < <(tr '\0' ' ' <"/proc/$other/cmdline" 2>/dev/null)
+}
+if already_running "$STATE"; then
+  echo "autodev: a runner (pid $(cat "$STATE/main.pid")) is already running in this container; not starting another" >&2
+  exit 0
+fi
 
 mkdir -p "$STATE" "$WORK"
+echo $$ >"$STATE/main.pid"   # the lock above, and the heartbeat signals it to request a graceful stop
 : >"$STATE/events.jsonl"
+# Copy every tool-call event into the container log as it happens. The status comment samples only
+# 5 calls a minute, so `az container logs` is the only full live record while the run is up.
+# events.stream, not events.jsonl: the hook trims the latter, and tail -F would replay it.
+: >"$STATE/events.stream"
+tail -n0 -F "$STATE/events.stream" 2>/dev/null | sed -u 's/^/EVENT /' >&2 &
 
 trap 'exit 0' EXIT                      # the exit-0 invariant, enforced structurally
 
@@ -29,12 +55,13 @@ trap 'exit 0' EXIT                      # the exit-0 invariant, enforced structu
 # be public.
 # NOTE the '#' delimiter. Using '|' collided with the alternation inside the pattern itself, so sed
 # died with "unknown option to `s'" and every force-land published its log tail UNREDACTED.
-scrub() {
-  sed -E "s#(ghp_|gho_|ghs_|ghu_|ghr_|github_pat_)[A-Za-z0-9_]{20,}#<redacted>#g
-          s#sk-ant-[A-Za-z0-9_-]{20,}#<redacted>#g
-          s#://[^/@[:space:]]+:[^/@[:space:]]+@#://<redacted>@#g
-          ${GH_TOKEN:+s#${GH_TOKEN}#<redacted>#g}"
+scrub_expr() {
+  printf '%s' "s#(ghp_|gho_|ghs_|ghu_|ghr_|github_pat_)[A-Za-z0-9_]{20,}#<redacted>#g
+s#sk-ant-[A-Za-z0-9_-]{20,}#<redacted>#g
+s#://[^/@[:space:]]+:[^/@[:space:]]+@#://<redacted>@#g
+${GH_TOKEN:+s#${GH_TOKEN}#<redacted>#g}"
 }
+scrub() { sed -E "$(scrub_expr)"; }
 
 log() { printf '%s  %s\n' "$(date -u +%H:%M:%SZ)" "$*" | tee -a "$LOG" >&2; }
 die_soft() { log "FATAL: $*"; FAIL_REASON="$*"; force_land; }
@@ -42,6 +69,10 @@ die_soft() { log "FATAL: $*"; FAIL_REASON="$*"; force_land; }
 # ── spec ───────────────────────────────────────────────────────────────────────────────────────
 if [[ -z "${AUTODEV_SPEC:-}" ]]; then log "FATAL: AUTODEV_SPEC empty"; exit 0; fi
 echo "$AUTODEV_SPEC" | base64 -d >"$STATE/spec.json" 2>/dev/null || { log "FATAL: bad base64 spec"; exit 0; }
+unset AUTODEV_SPEC   # decoded; nothing started from here on, the agent included, should inherit it
+# The transcripts upload SAS, if launch.sh minted one. Kept in an unexported variable, so nothing the
+# runner starts inherits it; it can only create and write this run's one blob anyway.
+TRANSCRIPTS_SAS=${AUTODEV_TRANSCRIPTS_SAS:-}; unset AUTODEV_TRANSCRIPTS_SAS
 jqs() { jq -r "$1" "$STATE/spec.json" 2>/dev/null; }
 
 RUN_ID=$(jqs '.run_id');       GOAL=$(jqs '.goal')
@@ -53,6 +84,10 @@ PLANNER=$(jqs '.plan.planner')
 [[ -n "$RUN_ID" && "$RUN_ID" != null ]] || { log "FATAL: no run_id"; exit 0; }
 [[ -n "$GOAL"   && "$GOAL"   != null ]] || { log "FATAL: no goal — refusing to run"; exit 0; }
 [[ -n "${GH_TOKEN:-}" ]] || { log "FATAL: GH_TOKEN unset — refusing to run"; exit 0; }
+# The agent runs without GH_TOKEN in its environment (run_claude), so nothing it starts inherits the
+# token by accident; the repo guard's gh shim and git credential helper read it from here instead.
+( umask 077; printf '%s' "$GH_TOKEN" >"$STATE/gh_token" ) \
+  || { log "FATAL: cannot write the token file — refusing to run"; exit 0; }
 
 # Caps arrive as the string "null" when absent. Unvalidated, `sleep null` fails instantly (wall rail
 # gone) and `(( x > null ))` aborts the background watchdog under set -u — both silent.
@@ -69,7 +104,7 @@ PLANNER=$(jqs '.plan.planner')
 
 STARTED_AT=$(date -u +%FT%TZ)
 PHASE=BOOTSTRAP; ISSUE=""; PR_URL=""; SPENT=0; COMMITS=0; FAIL_REASON=""; LANDED=0; HB_PID=""
-echo $$ >"$STATE/main.pid"   # the heartbeat signals this to request a graceful stop (see below)
+TRACE_POSTED=0; SELF_DELETE_RAN=0
 export GH_TOKEN GIT_TERMINAL_PROMPT=0
 
 log "run $RUN_ID · repo $REPO · branch $BRANCH"
@@ -173,19 +208,108 @@ Reason: ${FAIL_REASON:-cap exceeded or signal received}" >>"$LOG" 2>&1; then
   exit 0
 }
 
+# Optional: uploads the full transcripts, which the trace only summarises, as one tar.gz to the
+# blob container named in spec azure.transcripts. Absent field = no upload. Prints a one-line note
+# for the trace; every failure is a warning, never a failed run.
+#
+# With the SAS launch.sh minted as the person launching: create+write on <run_id>/transcripts.tar.gz
+# only, until the wall cap plus grace. Never as the managed identity. That identity is shared by
+# every run, so a storage role on it would let any run read or rewrite every other run's transcripts.
+upload_transcripts() {
+  local acct cont tmp blob
+  acct=$(jqs '.azure.transcripts.account // empty'); cont=$(jqs '.azure.transcripts.container // empty')
+  [[ -n "$acct$cont" ]] || return 0
+  # Both land in az argv; Azure's own naming rules double as an injection guard.
+  if ! [[ "$acct" =~ ^[a-z0-9]{3,24}$ && "$cont" =~ ^[a-z0-9][a-z0-9-]{2,62}$ ]]; then
+    log "warn: azure.transcripts account/container names are invalid — transcripts not uploaded"
+    echo "**Transcripts upload:** not uploaded — azure.transcripts in the spec has an invalid account or container name."
+    return 0
+  fi
+  if [[ -z "$TRANSCRIPTS_SAS" ]]; then
+    log "warn: azure.transcripts is set but launch passed no upload SAS — transcripts not uploaded"
+    echo "**Transcripts upload:** skipped — no upload SAS (launched with an older launch.sh?)."
+    return 0
+  fi
+  tmp=$(mktemp -d) || { log "warn: mktemp failed — transcripts not uploaded"; echo "**Transcripts upload:** FAILED (no temp dir)."; return 0; }
+  mkdir -p "$tmp/t"
+  cp -r "${CLAUDE_CONFIG_DIR:-/home/autodev/.claude}/projects" "$tmp/t/" 2>/dev/null
+  cp "$STATE/events.jsonl" "$STATE/events.stream" "$STATE/session.log" "$STATE"/claude-*.out "$tmp/t/" 2>/dev/null
+  # Redact a copy: transcripts hold every command and tool result, tokens included. If redaction
+  # fails (e.g. a token that breaks the sed script), nothing is uploaded.
+  if ! sed -E "$(scrub_expr)" </dev/null >/dev/null 2>&1 \
+     || ! find "$tmp/t" -type f -exec sed -E -i "$(scrub_expr)" {} + 2>>"$LOG"; then
+    rm -rf "$tmp"
+    log "warn: could not redact the transcripts — not uploaded"
+    echo "**Transcripts upload:** not uploaded — redaction failed."
+    return 0
+  fi
+  blob="$RUN_ID/transcripts.tar.gz"
+  # The SAS goes in a 0600 curl config, never argv (/proc/*/cmdline is world-readable), and the
+  # response body is discarded: nothing that echoes the URL reaches the log.
+  ( umask 077; printf 'url = "https://%s.blob.core.windows.net/%s/%s?%s"\n' \
+      "$acct" "$cont" "$blob" "$TRANSCRIPTS_SAS" >"$tmp/curl.cfg" )
+  if tar -czf "$tmp/transcripts.tar.gz" -C "$tmp/t" . 2>>"$LOG" \
+     && timeout 300 curl -sS --fail --config "$tmp/curl.cfg" -T "$tmp/transcripts.tar.gz" \
+          -H "x-ms-blob-type: BlockBlob" -H "x-ms-version: 2021-08-06" -o /dev/null 2>>"$LOG"; then
+    log "transcripts uploaded to $acct/$cont/$blob"
+    echo "**Transcripts upload:** \`$acct/$cont/$blob\` — fetch with \`scripts/transcripts.sh --spec <spec.json>\`."
+  else
+    log "warn: transcripts upload failed (SAS expired, or its signer lacks write on $acct/$cont)"
+    echo "**Transcripts upload:** upload FAILED — see the container log."
+  fi
+  rm -rf "$tmp"
+  return 0
+}
+
+# Posts the "## Trace" comment at most once. Best-effort by design: it runs on the way to the delete,
+# so every failure is a log line and a fallback body, never a reason to stop.
+post_trace() {
+  (( TRACE_POSTED )) && return 0
+  TRACE_POSTED=1
+  [[ -n "$ISSUE" ]] || { log "warn: no issue to post the trace into"; return 0; }
+  local body
+  if ! body=$(timeout "$TRACE_TIMEOUT" "$TRACE_SH" "$STATE" "${1:-}" 2>>"$LOG" | scrub) \
+     || [[ "$body" != "## Trace"* ]]; then
+    log "warn: trace.sh failed or timed out — posting a fallback trace"
+    body="## Trace
+_trace.sh failed or timed out; nothing more was recorded._${1:+
+
+$1}"
+  fi
+  timeout 60 gh issue comment "$ISSUE" --repo "$REPO" --body "$body" >/dev/null 2>>"$LOG" \
+    || log "warn: could not post the trace comment"
+  return 0
+}
+
+# Every path that ends the run lands here (DONE, force_land, SIGTERM/SIGINT via force_land). Order:
+# MI login once → transcripts upload → trace → delete. The trace is posted before the delete decision
+# so it exists even when the delete cannot happen; nothing before the delete can stop it.
 self_delete() {
+  (( SELF_DELETE_RAN )) && return 0
+  SELF_DELETE_RAN=1
+  local mi_ok=0 note newest
+  # A TERM during `wait` in run_claude never returns there, so the call that was running (usually
+  # the costliest) would be missing from the trace. Save it unless it was already saved.
+  newest=$(ls -t "$STATE"/claude-*.out 2>/dev/null | head -1)
+  if [[ -s "$STATE/claude.out" && ( -z "$newest" || "$STATE/claude.out" -nt "$newest" ) ]]; then
+    save_claude_out term
+  fi
+  # The upload needs no login (it carries its own SAS); the login is for the delete below.
+  note=$(upload_transcripts)
+  post_trace "$note"
+  { az login --identity ${AZURE_CLIENT_ID:+--username "$AZURE_CLIENT_ID"} >/dev/null 2>&1 \
+      || az login --identity >/dev/null 2>&1; } && mi_ok=1
+
   # Escape hatch for debugging a failing run: the container is the only place the full log exists
   # (ACI keeps 16 KB after stop, and nothing at all once the group is deleted).
   if [[ "${AUTODEV_NO_SELF_DELETE:-0}" == "1" ]]; then
     log "AUTODEV_NO_SELF_DELETE=1 — leaving the container group up for inspection. DELETE IT MANUALLY."
     return 0
   fi
+  (( mi_ok )) || { log "warn: MI login failed — container will NOT self-delete (reaper will catch it)"; return 0; }
   log "self-deleting $CG"
-  az login --identity ${AZURE_CLIENT_ID:+--username "$AZURE_CLIENT_ID"} >/dev/null 2>&1 \
-    || az login --identity >/dev/null 2>&1 \
-    || { log "warn: MI login failed — container will NOT self-delete (reaper will catch it)"; return 0; }
   az container delete --resource-group "$RG" --name "$CG" --yes >/dev/null 2>&1 &
-  sleep 5
+  sleep "$DELETE_WAIT"
 }
 
 trap 'FAIL_REASON="received SIGTERM"; force_land' TERM
@@ -317,7 +441,16 @@ log "provider ok"
 
 /opt/autodev/heartbeat.sh "$STATE" "$REPO" "$RUN_ID" & HB_PID=$!
 
-# ── claude driver ──────────────────────────────────────────────────────────────────────────────
+# ── claude driver ──
+# claude.out is overwritten by the next call; the trace reports cost/turns/models for each one, so
+# each result is kept as claude-<HHMMSS>-rc<rc>.out (with a -N suffix when that name is taken).
+save_claude_out() {
+  local base dest n=1
+  base="$STATE/claude-$(date -u +%H%M%S)-rc$1"; dest="$base.out"
+  while [[ -e "$dest" ]]; do n=$((n + 1)); dest="$base-$n.out"; done
+  cp "$STATE/claude.out" "$dest" 2>/dev/null
+}
+
 SESSION=""
 run_claude() {
   local prompt="$1" resume="${2:-}" out remaining rc cpid
@@ -333,10 +466,13 @@ run_claude() {
 
   # Background + wait, so bash can service TERM while claude runs, and so the rails have a PID to
   # kill. A command substitution here would make the whole run uninterruptible.
-  claude "${args[@]}" >"$STATE/claude.out" 2>>"$LOG" &
+  # Without GH_TOKEN (gh and git get it from $STATE/gh_token through the repo guard) or the spec
+  # (already unset above; stripped here too so no later change can hand it back).
+  env -u GH_TOKEN -u AUTODEV_SPEC -u AUTODEV_TRANSCRIPTS_SAS claude "${args[@]}" >"$STATE/claude.out" 2>>"$LOG" &
   cpid=$!; echo "$cpid" >"$STATE/claude.pid"
   wait "$cpid"; rc=$?
   rm -f "$STATE/claude.pid"
+  save_claude_out "$rc"
   out=$(tail -1 "$STATE/claude.out" 2>/dev/null)
 
   if (( rc != 0 )); then

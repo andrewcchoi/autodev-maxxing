@@ -17,6 +17,26 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -f "$SPEC" ]] || { echo "usage: launch.sh --spec <spec.json>" >&2; exit 2; }
 
+# For the optional transcripts upload: a user-delegation SAS signed as YOU (--as-user), good only to
+# create and write one blob, <run_id>/transcripts.tar.gz, over HTTPS, until $4 seconds from now
+# (capped below the 7-day user-delegation limit). The runner's managed identity is shared by every
+# run, so it holds no storage role: with one, any run could read or rewrite every other run's
+# transcripts. A SAS can never do more than its signer, so you need write on the container.
+mint_transcripts_sas() {  # account container run_id seconds → SAS on stdout
+  local acct=$1 cont=$2 run=$3 secs=$4 expiry sas
+  [[ "$acct" =~ ^[a-z0-9]{3,24}$ && "$cont" =~ ^[a-z0-9][a-z0-9-]{2,62}$ && "$run" =~ ^[A-Za-z0-9-]+$ ]] \
+    || { echo "azure.transcripts: invalid account, container or run id" >&2; return 1; }
+  [[ "$secs" =~ ^[0-9]+$ ]] || secs=0
+  (( secs > 518400 )) && secs=518400   # 6 days
+  (( secs < 3600 )) && secs=3600
+  expiry=$(date -u -d "+$secs seconds" +%Y-%m-%dT%H:%MZ)
+  sas=$(az storage blob generate-sas --as-user --auth-mode login --account-name "$acct" \
+          --container-name "$cont" --name "$run/transcripts.tar.gz" --permissions cw \
+          --expiry "$expiry" --https-only -o tsv 2>/dev/null | tr -d '\r"') || return 1
+  [[ "$sas" == *sig=* ]] || return 1
+  printf '%s' "$sas"
+}
+
 j() { jq -r "$1" "$SPEC"; }
 RUN_ID=$(j '.run_id'); RG=$(j '.azure.resource_group'); CG=$(j '.azure.container_group')
 IMAGE=$(j '.azure.image'); UAMI=$(j '.azure.uami_resource_id')
@@ -84,6 +104,17 @@ fi
 # Secure (write-only; not retrievable via the control plane)
 declare -a SECRETS=("GH_TOKEN=$PAT" "AUTODEV_SPEC=$SPEC_B64")
 [[ "$PROVIDER" == "apikey" ]] && SECRETS+=("ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:?apikey provider selected but ANTHROPIC_API_KEY unset}")
+
+# Optional transcripts upload: the SAS covers the whole run plus the reaper's 30-minute grace.
+TX_ACCT=$(j '.azure.transcripts.account // empty'); TX_CONT=$(j '.azure.transcripts.container // empty')
+if [[ -n "$TX_ACCT$TX_CONT" ]]; then
+  if ! TX_SAS=$(mint_transcripts_sas "$TX_ACCT" "$TX_CONT" "$RUN_ID" "$(( WALL + 1800 ))"); then
+    echo "could not mint the transcripts upload SAS on $TX_ACCT/$TX_CONT as you. You need Storage Blob" >&2
+    echo "Data Contributor on that container (preflight checks it); or drop azure.transcripts from the spec." >&2
+    exit 1
+  fi
+  SECRETS+=("AUTODEV_TRANSCRIPTS_SAS=$TX_SAS")
+fi
 
 # Expiry tag: a backstop reaper (scripts/teardown.sh --reap) uses this to clean up groups whose
 # container died before it could delete itself. Self-delete is the primary path; this is the net.

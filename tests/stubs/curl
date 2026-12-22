@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Stub curl: logs argv and the mode of any @file header argument, then prints $CURL_OUT.
+printf '%s\n' "curl $*" >>"${STUB_LOG:-/dev/null}"
+prev=""
+for a in "$@"; do
+  [[ "$a" == @* && -f "${a#@}" ]] && echo "curl-header-file mode=$(stat -c %a "${a#@}") $(cat "${a#@}")" >>"${STUB_LOG%/*}/curl-headers"
+  # The transcripts upload: its --config file (mode + contents) and the -T file it sends.
+  [[ "$prev" == --config && -f "$a" ]] && echo "curl-config mode=$(stat -c %a "$a") $(cat "$a")" >>"${STUB_LOG%/*}/curl-config"
+  [[ "$prev" == -T && -f "$a" && "${CURL_RC:-0}" == 0 ]] && cp "$a" "${STUB_LOG%/*}/uploaded.tar.gz"
+  prev=$a
+done
+printf '%s\n' "${CURL_OUT:-}"
+exit "${CURL_RC:-0}"
