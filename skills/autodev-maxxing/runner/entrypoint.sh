@@ -20,7 +20,26 @@ readonly PLANNERS=/opt/autodev/planners  # one <name>.txt + <name>.plugins per p
 readonly TRACE_SH=/opt/autodev/trace.sh TRACE_TIMEOUT=120
 readonly DELETE_WAIT=5                  # lets `az container delete` get its request out before we exit
 
+# One runner per container. Everything the agent runs inherits this container, and a copy of this
+# script started from inside a run (a test that eval'd it, run a9af34, 2026-12-21) emptied the live
+# run's event log, force-landed it and got as far as self-deleting it. So before anything touches
+# $STATE: if main.pid names a live entrypoint that isn't us, leave quietly. Checked against the
+# process's command line, so a stale pid reused by something else doesn't block a restart.
+already_running() {
+  local other
+  other=$(cat "$1/main.pid" 2>/dev/null) || return 1
+  [[ "$other" =~ ^[0-9]+$ && "$other" != "$$" ]] || return 1
+  kill -0 "$other" 2>/dev/null || return 1
+  # Not `tr | grep -q`: under pipefail, grep -q exiting early can fail the pipe and let a copy through.
+  grep -q 'entrypoint\.sh' < <(tr '\0' ' ' <"/proc/$other/cmdline" 2>/dev/null)
+}
+if already_running "$STATE"; then
+  echo "autodev: a runner (pid $(cat "$STATE/main.pid")) is already running in this container; not starting another" >&2
+  exit 0
+fi
+
 mkdir -p "$STATE" "$WORK"
+echo $$ >"$STATE/main.pid"   # the lock above, and the heartbeat signals it to request a graceful stop
 : >"$STATE/events.jsonl"
 # Copy every tool-call event into the container log as it happens. The status comment samples only
 # 5 calls a minute, so `az container logs` is the only full live record while the run is up.
@@ -50,6 +69,7 @@ die_soft() { log "FATAL: $*"; FAIL_REASON="$*"; force_land; }
 # ── spec ───────────────────────────────────────────────────────────────────────────────────────
 if [[ -z "${AUTODEV_SPEC:-}" ]]; then log "FATAL: AUTODEV_SPEC empty"; exit 0; fi
 echo "$AUTODEV_SPEC" | base64 -d >"$STATE/spec.json" 2>/dev/null || { log "FATAL: bad base64 spec"; exit 0; }
+unset AUTODEV_SPEC   # decoded; nothing started from here on, the agent included, should inherit it
 jqs() { jq -r "$1" "$STATE/spec.json" 2>/dev/null; }
 
 RUN_ID=$(jqs '.run_id');       GOAL=$(jqs '.goal')
@@ -61,6 +81,10 @@ PLANNER=$(jqs '.plan.planner')
 [[ -n "$RUN_ID" && "$RUN_ID" != null ]] || { log "FATAL: no run_id"; exit 0; }
 [[ -n "$GOAL"   && "$GOAL"   != null ]] || { log "FATAL: no goal — refusing to run"; exit 0; }
 [[ -n "${GH_TOKEN:-}" ]] || { log "FATAL: GH_TOKEN unset — refusing to run"; exit 0; }
+# The agent runs without GH_TOKEN in its environment (run_claude), so nothing it starts inherits the
+# token by accident; the repo guard's gh shim and git credential helper read it from here instead.
+( umask 077; printf '%s' "$GH_TOKEN" >"$STATE/gh_token" ) \
+  || { log "FATAL: cannot write the token file — refusing to run"; exit 0; }
 
 # Caps arrive as the string "null" when absent. Unvalidated, `sleep null` fails instantly (wall rail
 # gone) and `(( x > null ))` aborts the background watchdog under set -u — both silent.
@@ -78,7 +102,6 @@ PLANNER=$(jqs '.plan.planner')
 STARTED_AT=$(date -u +%FT%TZ)
 PHASE=BOOTSTRAP; ISSUE=""; PR_URL=""; SPENT=0; COMMITS=0; FAIL_REASON=""; LANDED=0; HB_PID=""
 TRACE_POSTED=0; SELF_DELETE_RAN=0
-echo $$ >"$STATE/main.pid"   # the heartbeat signals this to request a graceful stop (see below)
 export GH_TOKEN GIT_TERMINAL_PROMPT=0
 
 log "run $RUN_ID · repo $REPO · branch $BRANCH"
@@ -431,7 +454,9 @@ run_claude() {
 
   # Background + wait, so bash can service TERM while claude runs, and so the rails have a PID to
   # kill. A command substitution here would make the whole run uninterruptible.
-  claude "${args[@]}" >"$STATE/claude.out" 2>>"$LOG" &
+  # Without GH_TOKEN (gh and git get it from $STATE/gh_token through the repo guard) or the spec
+  # (already unset above; stripped here too so no later change can hand it back).
+  env -u GH_TOKEN -u AUTODEV_SPEC claude "${args[@]}" >"$STATE/claude.out" 2>>"$LOG" &
   cpid=$!; echo "$cpid" >"$STATE/claude.pid"
   wait "$cpid"; rc=$?
   rm -f "$STATE/claude.pid"

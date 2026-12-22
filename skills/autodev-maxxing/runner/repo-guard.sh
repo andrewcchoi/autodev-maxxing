@@ -9,8 +9,8 @@
 #   2. a `gh` wrapper that rejects API calls naming any other repo
 #   3. a pre-commit hook enforcing the run spec's deny globs
 #
-# HONEST LIMITATION: Claude runs as the same uid that owns these files, and $GH_TOKEN is in its
-# environment. A deliberate agent can therefore defeat all three. What this genuinely stops is the
+# HONEST LIMITATION: Claude runs as the same uid that owns these files, and can read the token file
+# ($STATE/gh_token) that the helper and the shim use. A deliberate agent can therefore defeat all three. What this genuinely stops is the
 # realistic threat — an agent that follows a cross-repo link, a prompt-injected instruction in repo
 # content, or a plain mistake. Real containment would need egress filtering, which ACI cannot do
 # (--add-capabilities is silently ignored outside --sku Confidential), or a repo-scoped token, which
@@ -47,7 +47,8 @@ while IFS='=' read -r k v; do [[ -n "$k" ]] && q[$k]="$v"; done
 p="${q[path]:-}"; p="${p%.git}"
 [[ "${p,,}" == "${allowed,,}" ]] || {
   echo "autodev repo-guard: refusing credentials for '${q[path]:-?}' (allowed: $allowed)" >&2; exit 0; }
-printf 'username=x-access-token\npassword=%s\n' "${GH_TOKEN:-}"
+# The agent's environment has no GH_TOKEN (entrypoint run_claude), so read the run's token file.
+printf 'username=x-access-token\npassword=%s\n' "${GH_TOKEN:-$(cat /home/autodev/state/gh_token 2>/dev/null)}"
 HELPER
 chmod 0755 "$BIN/autodev-cred"
 [[ -x "$BIN/autodev-cred" ]] || { echo "repo-guard: cred helper not installed" >&2; exit 1; }
@@ -98,6 +99,8 @@ for a in "\$@"; do
   esac
   prev="\$a"
 done
+# The agent's environment has no GH_TOKEN (entrypoint run_claude), so gh gets the run's token here.
+[[ -n "\${GH_TOKEN:-}" ]] || { GH_TOKEN="\$(cat /home/autodev/state/gh_token 2>/dev/null)"; export GH_TOKEN; }
 exec "$REAL_GH" "\$@"
 HELPER
 chmod 0755 "$BIN/gh"
