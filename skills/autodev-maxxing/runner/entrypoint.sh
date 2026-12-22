@@ -20,6 +20,9 @@ readonly PLANNERS=/opt/autodev/planners  # one <name>.txt + <name>.plugins per p
 
 mkdir -p "$STATE" "$WORK"
 : >"$STATE/events.jsonl"
+# Copy every tool-call event into the container log as it happens. The status comment samples only
+# 5 calls a minute, so `az container logs` is the only full live record while the run is up.
+tail -n0 -F "$STATE/events.jsonl" 2>/dev/null | sed -u 's/^/EVENT /' >&2 &
 
 trap 'exit 0' EXIT                      # the exit-0 invariant, enforced structurally
 
@@ -337,6 +340,8 @@ run_claude() {
   cpid=$!; echo "$cpid" >"$STATE/claude.pid"
   wait "$cpid"; rc=$?
   rm -f "$STATE/claude.pid"
+  # claude.out is overwritten by the next call; the trace reports cost/turns/models for each one.
+  cp "$STATE/claude.out" "$STATE/claude-$(date -u +%H%M%S)-rc$rc.out" 2>/dev/null
   out=$(tail -1 "$STATE/claude.out" 2>/dev/null)
 
   if (( rc != 0 )); then
