@@ -18,7 +18,7 @@ new_case() {
   STATE="$C/state"; LOG="$STATE/session.log"
   ISSUE=7; REPO=o/r; RG=rg; CG=cg-1; RUN_ID=abc123
   TRACE_SH="$RUNNER/trace.sh"; TRACE_TIMEOUT=5; DELETE_WAIT=0
-  TRACE_POSTED=0; SELF_DELETE_RAN=0
+  TRACE_POSTED=0; SELF_DELETE_RAN=0; TRANSCRIPTS_SAS=""
   export CLAUDE_CONFIG_DIR="$C/cfg"
   echo '{"run_id":"abc123","azure":{"resource_group":"rg","container_group":"cg-1"}}' >"$STATE/spec.json"
   eval "$FNS"
@@ -111,25 +111,39 @@ with_transcripts() {  # spec field + a small transcript tree carrying planted se
   echo '{"total_cost_usd":1}' >"$STATE/claude-101500-rc0.out"
 }
 
+SAS="se=2026-12-22T09:00Z&sp=cw&spr=https&sv=2022-11-02&sr=b&sig=SECRETsig123"
+uploads() { grep -c '^curl .*-T ' "$STUB_LOG"; }
+
 ( new_case tx_absent
+  TRANSCRIPTS_SAS=$SAS
   self_delete
-  assert_eq "transcripts absent: no az storage call" 0 "$(grep -c '^az storage' "$STUB_LOG")"
+  assert_eq "transcripts absent: no upload" 0 "$(uploads)"
   assert_not_contains "transcripts absent: no note" "$(first_comment)" "Transcripts upload:"
   assert_eq "transcripts absent: still deleted" 1 "$(deleted)"
 )
 ( new_case tx_upload
   export GH_TOKEN="tok$(printf 'w%.0s' {1..30})"
+  TRANSCRIPTS_SAS=$SAS
   with_transcripts "$TRANSCRIPTS"
   self_delete
-  assert_contains "upload: as the MI, to <run_id>/transcripts.tar.gz" "$(grep '^az storage' "$STUB_LOG")" \
-    "az storage blob upload --auth-mode login --account-name stacct --container-name autodev-transcripts --name abc123/transcripts.tar.gz"
-  assert_true "upload: login happened before the upload" test "$(grep -n '^az login' "$STUB_LOG" | head -1 | cut -d: -f1)" -lt "$(grep -n '^az storage' "$STUB_LOG" | cut -d: -f1)"
+  assert_eq "upload: one PUT" 1 "$(uploads)"
+  assert_eq "upload: never as the managed identity (no az storage call)" 0 "$(grep -c '^az storage' "$STUB_LOG")"
+  cfg=$(cat "$C/curl-config" 2>/dev/null)
+  assert_contains "upload: config file is 0600" "$cfg" "mode=600"
+  assert_contains "upload: to <run_id>/transcripts.tar.gz with the SAS" "$cfg" \
+    "url = \"https://stacct.blob.core.windows.net/autodev-transcripts/abc123/transcripts.tar.gz?$SAS\""
+  assert_not_contains "upload: SAS not on curl's command line" "$(grep '^curl' "$STUB_LOG")" "SECRETsig123"
+  assert_contains "upload: as a block blob" "$(grep '^curl' "$STUB_LOG")" "x-ms-blob-type: BlockBlob"
+  assert_not_contains "upload: SAS not in the session log" "$(cat "$LOG")" "SECRETsig123"
+  assert_not_contains "upload: SAS not in the trace" "$(first_comment)" "SECRETsig123"
+  assert_true "upload: before the trace comment" test "$(grep -n '^curl' "$STUB_LOG" | head -1 | cut -d: -f1)" -lt "$(grep -n '^gh issue comment' "$STUB_LOG" | cut -d: -f1)"
   listing=$(tar -tzf "$C/uploaded.tar.gz" 2>/dev/null)
   assert_contains "tarball has the main transcript" "$listing" "projects/-w/s1.jsonl"
   assert_contains "tarball has the subagent transcript" "$listing" "projects/-w/s1/subagents/agent-a1.jsonl"
   assert_contains "tarball has events.jsonl" "$listing" "events.jsonl"
   assert_contains "tarball has session.log" "$listing" "session.log"
   assert_contains "tarball has claude-*.out" "$listing" "claude-101500-rc0.out"
+  assert_not_contains "tarball has no curl config" "$listing" "curl.cfg"
   mkdir -p "$C/un" && tar -xzf "$C/uploaded.tar.gz" -C "$C/un" 2>/dev/null
   assert_eq "tarball: planted ghp_ token redacted" "" "$(grep -rl "$PLANT" "$C/un")"
   assert_eq "tarball: GH_TOKEN redacted" "" "$(grep -rl "$GH_TOKEN" "$C/un")"
@@ -138,7 +152,8 @@ with_transcripts() {  # spec field + a small transcript tree carrying planted se
   assert_eq "upload: still deleted" 1 "$(deleted)"
 )
 ( new_case tx_upload_fails
-  export AZ_FAIL_UPLOAD=1
+  export CURL_RC=22
+  TRANSCRIPTS_SAS=$SAS
   with_transcripts "$TRANSCRIPTS"
   self_delete; rc=$?
   assert_eq "upload fails: rc 0" 0 "$rc"
@@ -146,20 +161,29 @@ with_transcripts() {  # spec field + a small transcript tree carrying planted se
   assert_contains "upload fails: trace says so" "$(first_comment)" "upload FAILED"
   assert_eq "upload fails: still deleted" 1 "$(deleted)"
 )
+( new_case tx_no_sas
+  with_transcripts "$TRANSCRIPTS"
+  self_delete
+  assert_eq "no SAS: no upload" 0 "$(uploads)"
+  assert_contains "no SAS: trace notes the skip" "$(first_comment)" "skipped"
+  assert_eq "no SAS: still deleted" 1 "$(deleted)"
+)
 ( new_case tx_bad_name
+  TRANSCRIPTS_SAS=$SAS
   with_transcripts '{"account":"Bad_Name","container":"c1c"}'
   self_delete
-  assert_eq "bad account: no az storage call" 0 "$(grep -c '^az storage' "$STUB_LOG")"
+  assert_eq "bad account: no upload" 0 "$(uploads)"
   assert_contains "bad account: warn logged" "$(cat "$LOG")" "warn:"
   assert_contains "bad account: trace notes it" "$(first_comment)" "not uploaded"
   assert_eq "bad account: still deleted" 1 "$(deleted)"
 )
 ( new_case tx_no_login
   export AZ_FAIL_LOGIN=1
+  TRANSCRIPTS_SAS=$SAS
   with_transcripts "$TRANSCRIPTS"
   self_delete
-  assert_eq "no MI login: no az storage call" 0 "$(grep -c '^az storage' "$STUB_LOG")"
-  assert_contains "no MI login: trace notes the skip" "$(first_comment)" "skipped"
+  assert_eq "no MI login: the upload needs none, so it still happens" 1 "$(uploads)"
+  assert_eq "no MI login: no delete" 0 "$(deleted)"
 )
 
 ( new_case killed_mid_call
@@ -176,9 +200,10 @@ with_transcripts() {  # spec field + a small transcript tree carrying planted se
 )
 ( new_case scrub_broken
   export GH_TOKEN='abc#defghij'
+  TRANSCRIPTS_SAS=$SAS
   with_transcripts "$TRANSCRIPTS"
   self_delete
-  assert_eq "redaction fails: nothing uploaded" 0 "$(grep -c '^az storage' "$STUB_LOG")"
+  assert_eq "redaction fails: nothing uploaded" 0 "$(uploads)"
   assert_contains "redaction fails: trace notes it" "$(first_comment)" "not uploaded"
   assert_eq "redaction fails: still deleted" 1 "$(deleted)"
 )

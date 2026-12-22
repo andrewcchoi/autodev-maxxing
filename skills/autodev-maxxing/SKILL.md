@@ -112,8 +112,9 @@ This is the gate. It verifies, and reports pass/fail per line:
 - The target repo exists and the branch is free
 - Which model provider is live (Foundry deployment reachable, or API key fallback)
 - Regional quota for the requested vCPU/memory
-- Only with `--transcripts-account`/`--transcripts-container`: the UAMI holds Storage Blob Data
-  Contributor on that container, so the optional transcripts upload will work
+- Only with `--transcripts-account`/`--transcripts-container`: **you** hold Storage Blob Data
+  Contributor on that container and can sign a user-delegation SAS, which launch passes to the run
+  for its one upload; and it warns if the shared UAMI still holds a blob role there
 
 **Never launch on a failed preflight.** Fix the finding or tell the user what they need to do. A run
 that starts without a working self-delete path is the single most expensive failure available here.

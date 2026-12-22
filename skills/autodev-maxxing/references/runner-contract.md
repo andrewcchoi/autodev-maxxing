@@ -105,8 +105,11 @@ to fork the machinery that self-deletes the container.
 
 ### `azure.transcripts`
 
-Optional. When set, the runner uploads the full session transcripts just before it self-deletes —
-see [Trace and transcripts](#trace-and-transcripts). When absent nothing is uploaded and nothing new
+Optional. When set, `launch.sh` signs a user-delegation SAS as the person launching (create+write
+on `<run_id>/transcripts.tar.gz` only, HTTPS only, until the wall cap plus 30 minutes) and passes it
+as `AUTODEV_TRANSCRIPTS_SAS`; the runner uploads the full session transcripts with it just before it
+self-deletes — see [Trace and transcripts](#trace-and-transcripts). Launch refuses to start if it
+cannot sign the SAS. The UAMI holds no storage role. When absent nothing is uploaded and nothing new
 is required: no storage account, no role, no preflight flags. One-time setup is in
 `azure-setup.md` → *Optional: full transcripts*.
 
@@ -117,8 +120,9 @@ control plane; anything in `--environment-variables` can be read by anyone with 
 
 | Variable | Transport | Notes |
 |---|---|---|
-| `AUTODEV_SPEC` | plain (base64) | Not secret. Readable in the portal, which is useful for triage. |
-| `GH_TOKEN` | **secure** | Fine-grained PAT. Never logged, never echoed into the issue. |
+| `AUTODEV_SPEC` | **secure** (base64) | Unset once decoded into `$STATE/spec.json`; the agent never sees it. |
+| `GH_TOKEN` | **secure** | Fine-grained PAT. Never logged, never echoed into the issue. Written to `$STATE/gh_token` (0600) and kept out of the agent's environment: the repo guard's `gh` shim and git credential helper read the file. |
+| `AUTODEV_TRANSCRIPTS_SAS` | **secure** | Only with `azure.transcripts`: the upload SAS. Moved into an unexported variable at start; the agent never inherits it. |
 | `ANTHROPIC_API_KEY` | **secure** | Only when `provider.kind == "apikey"`. |
 | `CLAUDE_CODE_USE_FOUNDRY` | plain | `1` when `provider.kind == "foundry"`. |
 | `AZURE_CLIENT_ID` | plain | UAMI client id, for `DefaultAzureCredential`. |
@@ -263,7 +267,7 @@ Reachable from any phase, and the reason nothing is ever lost:
    50 events, and the tail of the session log
 4. Post the post-mortem as a final issue comment — **this happens before the container exits**,
    because afterwards only 16 KB of log survives
-5. `self_delete`: post the `## Trace` comment (and, if configured, upload the transcripts), then
+5. `self_delete`: upload the transcripts if configured, post the `## Trace` comment, then
    `az container delete --yes` via the UAMI — see below
 6. **`exit 0`** — never nonzero, or ACI may restart the container and re-run the agent
 
@@ -276,15 +280,15 @@ sessions did — which subagents ran, which skills loaded, which models answered
 with the container. So every path that ends the run (DONE, force-land, SIGTERM/SIGINT via force-land)
 goes through `self_delete`, which runs at most once and does, in order:
 
-1. **MI login**, once (`az login --identity`).
-2. **Transcripts upload**, only when `azure.transcripts` is set: a redacted copy of the projects
-   folder, `events.jsonl`, `events.stream`, `session.log` and `claude-*.out` goes into one tar.gz, uploaded to
-   `<container>/<run_id>/transcripts.tar.gz` with `az storage blob upload --auth-mode login` as the
-   run's managed identity. Invalid names, a failed login or a failed upload log a `warn:` line and
-   add a note to the trace; they never fail the run. Fetch it with `scripts/transcripts.sh --spec
-   <spec.json>`.
-3. **Trace comment**: `runner/trace.sh` (under a 120 s timeout, output scrubbed) builds a `## Trace`
+1. **Transcripts upload**, only when `azure.transcripts` is set: a redacted copy of the projects
+   folder, `events.jsonl`, `events.stream`, `session.log` and `claude-*.out` goes into one tar.gz,
+   PUT to `<container>/<run_id>/transcripts.tar.gz` with `curl` and the launch's SAS (from a 0600
+   curl config, never argv). No login, and never as the managed identity. Invalid names, a missing
+   SAS or a failed upload log a `warn:` line and add a note to the trace; they never fail the run.
+   Fetch it with `scripts/transcripts.sh --spec <spec.json>`.
+2. **Trace comment**: `runner/trace.sh` (under a 120 s timeout, output scrubbed) builds a `## Trace`
    issue comment, posted once. If it fails or times out a one-line fallback `## Trace` is posted.
+3. **MI login**, once (`az login --identity`), for the delete.
 4. **Delete** — unless `AUTODEV_NO_SELF_DELETE=1` or the MI login failed (warned; the reaper catches
    it).
 

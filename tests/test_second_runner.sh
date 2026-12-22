@@ -54,10 +54,12 @@ write_status() { :; }
 log() { echo "$*" >>"$LOG"; }
 eval "$(extract_fn "$EP" save_claude_out run_claude)"
 : >"$STUB_LOG"
-GH_TOKEN=fake-token AUTODEV_SPEC=e30= run_claude "do it"
+GH_TOKEN=fake-token AUTODEV_SPEC=e30= AUTODEV_TRANSCRIPTS_SAS=sig=x run_claude "do it"
 assert_contains "claude starts without GH_TOKEN" "$(cat "$STUB_LOG")" "GH_TOKEN=unset"
 assert_contains "claude starts without AUTODEV_SPEC" "$(cat "$STUB_LOG")" "AUTODEV_SPEC=unset"
 assert_true "the entrypoint unsets AUTODEV_SPEC once decoded" grep -q '^unset AUTODEV_SPEC' "$EP"
+assert_contains "claude starts without the transcripts SAS" "$(cat "$STUB_LOG")" "AUTODEV_TRANSCRIPTS_SAS=unset"
+assert_true "the entrypoint keeps the SAS unexported" grep -q '^TRANSCRIPTS_SAS=\${AUTODEV_TRANSCRIPTS_SAS:-}; unset AUTODEV_TRANSCRIPTS_SAS' "$EP"
 assert_true "the entrypoint writes the token file 0600" grep -q 'umask 077; printf .%s. "\$GH_TOKEN" >"\$STATE/gh_token"' "$EP"
 
 # ── the repo guard's helper and shim read the token file ──

@@ -33,8 +33,10 @@ minute) never shows.
 
 No `## Trace` comment usually means the container died before `self_delete` (OOM, hard crash). A
 trace that says "trace.sh failed or timed out" means the comment was posted but the summary was not
-built — check the log for the `warn:` line. "Transcripts upload: upload FAILED" is almost always a
-missing **Storage Blob Data Contributor** for the UAMI on the container; preflight checks it.
+built — check the log for the `warn:` line. "Transcripts upload: upload FAILED" means the SAS was
+refused: it expired (the run outlived its wall cap plus 30 minutes) or its signer, the person who
+launched, lacks **Storage Blob Data Contributor** on the container; preflight checks the latter.
+"skipped — no upload SAS" means the run was launched by a `launch.sh` that predates the SAS.
 
 ## Symptom → cause
 

@@ -133,27 +133,47 @@ else
 fi
 
 # ── transcripts upload (optional) ──────────────────────────────────────────────────────────────
-# Only when the spec sets azure.transcripts. A missing role does not break the run (the upload only
-# warns), but it silently loses the one full record of what the run did, so it blocks here.
+# Only when the spec sets azure.transcripts. The upload uses a SAS launch.sh signs as you, so these
+# checks are about YOU, not the managed identity. A missing role does not break the run (the upload
+# only warns), but it silently loses the one full record of what the run did, so it blocks here.
 # Data-plane roles only: control-plane Owner/Contributor grant nothing under --auth-mode login.
 if [[ -n "$TX_ACCT" || -n "$TX_CONT" ]]; then
   sect "Transcripts upload"
   if [[ -z "$TX_ACCT" || -z "$TX_CONT" ]]; then
     fail "pass both --transcripts-account and --transcripts-container (spec azure.transcripts needs both)"
-  elif [[ -z "${PRINCIPAL:-}" ]]; then
-    fail "no resolvable --uami — the upload runs as the UAMI, so its role cannot be checked"
   elif ! ACCT_ID=$(az storage account show -n "$TX_ACCT" --query id -o tsv 2>/dev/null | tr -d '\r') || [[ -z "$ACCT_ID" ]]; then
     fail "storage account $TX_ACCT not found (or not visible to you) — see references/azure-setup.md"
   else
     tx_scope="$ACCT_ID/blobServices/default/containers/$TX_CONT"
-    roles=$(az role assignment list --assignee "$PRINCIPAL" --scope "$tx_scope" --include-inherited \
-         --query "[?roleDefinitionName=='Storage Blob Data Contributor' || roleDefinitionName=='Storage Blob Data Owner'].roleDefinitionName" \
-         -o tsv 2>/dev/null | tr -d '\r')
-    if [[ -n "$roles" ]]; then
-      pass "UAMI holds $(head -1 <<<"$roles") on $TX_ACCT/$TX_CONT — transcripts will upload"
+    data_roles="[?roleDefinitionName=='Storage Blob Data Contributor' || roleDefinitionName=='Storage Blob Data Owner'].roleDefinitionName"
+    # launch.sh signs the upload SAS as you, and a SAS can never do more than its signer: you need
+    # write on the container, and the right to sign (the user delegation key). Minting one here is
+    # harmless: a SAS creates nothing and this one names no real blob.
+    if ME=$(az ad signed-in-user show --query id -o tsv 2>/dev/null | tr -d '\r') && [[ -n "$ME" ]]; then
+      roles=$(az role assignment list --assignee "$ME" --scope "$tx_scope" --include-inherited \
+           --query "$data_roles" -o tsv 2>/dev/null | tr -d '\r')
+      if [[ -n "$roles" ]]; then pass "you hold $(head -1 <<<"$roles") on $TX_ACCT/$TX_CONT"
+      else fail "you lack Storage Blob Data Contributor on $TX_ACCT/$TX_CONT, so the upload SAS could not write. Fix:
+          az role assignment create --assignee $ME --role \"Storage Blob Data Contributor\" --scope $tx_scope"
+      fi
     else
-      fail "UAMI lacks Storage Blob Data Contributor on $TX_ACCT/$TX_CONT; the upload would fail. Fix:
-          az role assignment create --assignee $PRINCIPAL --role \"Storage Blob Data Contributor\" --scope $tx_scope"
+      warn "signed in as something other than a user, so your blob role was not checked"
+    fi
+    # Not `az … | grep -q`: under pipefail, grep -q exiting early can fail the pipe.
+    if grep -q 'sig=' < <(az storage blob generate-sas --as-user --auth-mode login --account-name "$TX_ACCT" \
+         --container-name "$TX_CONT" --name preflight-check --permissions cw \
+         --expiry "$(date -u -d '+10 minutes' +%Y-%m-%dT%H:%MZ)" --https-only -o tsv 2>/dev/null); then
+      pass "you can sign the upload SAS (user delegation key)"
+    else
+      fail "could not sign a user-delegation SAS on $TX_ACCT/$TX_CONT as you — launch would refuse"
+    fi
+    # The managed identity needs no storage role now, and must not keep one: it is shared by every
+    # run, so it would let any run read or rewrite every other run's transcripts.
+    if [[ -n "${PRINCIPAL:-}" ]]; then
+      uroles=$(az role assignment list --assignee "$PRINCIPAL" --scope "$tx_scope" --include-inherited \
+           --query "[?starts_with(roleDefinitionName, 'Storage Blob Data')].roleDefinitionName" -o tsv 2>/dev/null | tr -d '\r')
+      [[ -z "$uroles" ]] || warn "the UAMI holds $(head -1 <<<"$uroles") on $TX_ACCT/$TX_CONT: no longer needed, and it lets any run read every run's transcripts. Remove it:
+          az role assignment delete --assignee $PRINCIPAL --role \"$(head -1 <<<"$uroles")\" --scope $tx_scope"
     fi
   fi
 fi

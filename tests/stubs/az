@@ -11,17 +11,21 @@ case "$1 ${2:-} ${3:-}" in
   "container logs"*)
     [[ "${AZ_FAIL_LOGS:-0}" == 1 ]] && { echo "UnicodeEncodeError: 'charmap' codec can't encode character '\u26a0'" >&2; exit 1; }
     printf '%s\n' "${AZ_LOGS_OUT:-}"; exit 0 ;;
-  "storage blob upload")
-    [[ "${AZ_FAIL_UPLOAD:-0}" == 1 ]] && { echo "ERROR: AuthorizationPermissionMismatch" >&2; exit 1; }
-    cp "$(arg --file "$@")" "${STUB_LOG%/*}/uploaded.tar.gz"; exit 0 ;;
+  "storage blob generate-sas")
+    [[ "${AZ_FAIL_SAS:-0}" == 1 ]] && { echo "ERROR: AuthorizationPermissionMismatch" >&2; exit 1; }
+    echo "se=$(arg --expiry "$@")&sp=$(arg --permissions "$@")&spr=https&sv=2022-11-02&sr=b&sig=stubSIG"; exit 0 ;;
+  "ad signed-in-user show") [[ -n "${AZ_ME-me-0001}" ]] || exit 1; echo "${AZ_ME-me-0001}"; exit 0 ;;
   "storage blob download")
     [[ "${AZ_FAIL_DOWNLOAD:-0}" == 1 ]] && { echo "ERROR: BlobNotFound" >&2; exit 1; }
     cp "$AZ_DOWNLOAD_SRC" "$(arg --file "$@")"; exit 0 ;;
   "account show "*) echo "sub-1"; exit 0 ;;
   "account get-access-token"*) printf '%s\n' "${AZ_TOKEN:-stub-token}"; exit 0 ;;
-  # Blob-scope queries answer $AZ_ROLES; any other scope answers Contributor (the self-delete check).
+  # Blob-scope queries answer $AZ_ROLES for you and $AZ_UAMI_ROLES for the UAMI (pid-0001); any
+  # other scope answers Contributor (the self-delete check).
   "role assignment list")
-    if [[ "$(arg --scope "$@")" == */blobServices/* ]]; then printf '%s\n' "${AZ_ROLES:-}"; else echo Contributor; fi
+    if [[ "$(arg --scope "$@")" != */blobServices/* ]]; then echo Contributor
+    elif [[ "$(arg --assignee "$@")" == "${AZ_PRINCIPAL-pid-0001}" ]]; then printf '%s\n' "${AZ_UAMI_ROLES:-}"
+    else printf '%s\n' "${AZ_ROLES:-}"; fi
     exit 0 ;;
   "identity show --ids") echo "${AZ_PRINCIPAL-pid-0001}"; exit 0 ;;
   "storage account show")

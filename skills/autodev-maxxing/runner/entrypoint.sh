@@ -70,6 +70,9 @@ die_soft() { log "FATAL: $*"; FAIL_REASON="$*"; force_land; }
 if [[ -z "${AUTODEV_SPEC:-}" ]]; then log "FATAL: AUTODEV_SPEC empty"; exit 0; fi
 echo "$AUTODEV_SPEC" | base64 -d >"$STATE/spec.json" 2>/dev/null || { log "FATAL: bad base64 spec"; exit 0; }
 unset AUTODEV_SPEC   # decoded; nothing started from here on, the agent included, should inherit it
+# The transcripts upload SAS, if launch.sh minted one. Kept in an unexported variable, so nothing the
+# runner starts inherits it; it can only create and write this run's one blob anyway.
+TRANSCRIPTS_SAS=${AUTODEV_TRANSCRIPTS_SAS:-}; unset AUTODEV_TRANSCRIPTS_SAS
 jqs() { jq -r "$1" "$STATE/spec.json" 2>/dev/null; }
 
 RUN_ID=$(jqs '.run_id');       GOAL=$(jqs '.goal')
@@ -206,10 +209,14 @@ Reason: ${FAIL_REASON:-cap exceeded or signal received}" >>"$LOG" 2>&1; then
 }
 
 # Optional: uploads the full transcripts, which the trace only summarises, as one tar.gz to the
-# blob container named in spec azure.transcripts, as the run's managed identity. Absent field = no
-# upload. Prints a one-line note for the trace; every failure is a warning, never a failed run.
+# blob container named in spec azure.transcripts. Absent field = no upload. Prints a one-line note
+# for the trace; every failure is a warning, never a failed run.
+#
+# With the SAS launch.sh minted as the person launching: create+write on <run_id>/transcripts.tar.gz
+# only, until the wall cap plus grace. Never as the managed identity. That identity is shared by
+# every run, so a storage role on it would let any run read or rewrite every other run's transcripts.
 upload_transcripts() {
-  local mi_ok=${1:-0} acct cont tmp blob
+  local acct cont tmp blob
   acct=$(jqs '.azure.transcripts.account // empty'); cont=$(jqs '.azure.transcripts.container // empty')
   [[ -n "$acct$cont" ]] || return 0
   # Both land in az argv; Azure's own naming rules double as an injection guard.
@@ -218,9 +225,9 @@ upload_transcripts() {
     echo "**Transcripts upload:** not uploaded — azure.transcripts in the spec has an invalid account or container name."
     return 0
   fi
-  if (( ! mi_ok )); then
-    log "warn: MI login failed — transcripts upload skipped"
-    echo "**Transcripts upload:** skipped — managed identity login failed."
+  if [[ -z "$TRANSCRIPTS_SAS" ]]; then
+    log "warn: azure.transcripts is set but launch passed no upload SAS — transcripts not uploaded"
+    echo "**Transcripts upload:** skipped — no upload SAS (launched with an older launch.sh?)."
     return 0
   fi
   tmp=$(mktemp -d) || { log "warn: mktemp failed — transcripts not uploaded"; echo "**Transcripts upload:** FAILED (no temp dir)."; return 0; }
@@ -237,13 +244,17 @@ upload_transcripts() {
     return 0
   fi
   blob="$RUN_ID/transcripts.tar.gz"
+  # The SAS goes in a 0600 curl config, never argv (/proc/*/cmdline is world-readable), and the
+  # response body is discarded: nothing that echoes the URL reaches the log.
+  ( umask 077; printf 'url = "https://%s.blob.core.windows.net/%s/%s?%s"\n' \
+      "$acct" "$cont" "$blob" "$TRANSCRIPTS_SAS" >"$tmp/curl.cfg" )
   if tar -czf "$tmp/transcripts.tar.gz" -C "$tmp/t" . 2>>"$LOG" \
-     && timeout 300 az storage blob upload --auth-mode login --account-name "$acct" --container-name "$cont" \
-          --name "$blob" --file "$tmp/transcripts.tar.gz" --overwrite --only-show-errors >>"$LOG" 2>&1; then
+     && timeout 300 curl -sS --fail --config "$tmp/curl.cfg" -T "$tmp/transcripts.tar.gz" \
+          -H "x-ms-blob-type: BlockBlob" -H "x-ms-version: 2021-08-06" -o /dev/null 2>>"$LOG"; then
     log "transcripts uploaded to $acct/$cont/$blob"
     echo "**Transcripts upload:** \`$acct/$cont/$blob\` — fetch with \`scripts/transcripts.sh --spec <spec.json>\`."
   else
-    log "warn: transcripts upload failed (needs Storage Blob Data Contributor on $acct/$cont)"
+    log "warn: transcripts upload failed (SAS expired, or its signer lacks write on $acct/$cont)"
     echo "**Transcripts upload:** upload FAILED — see the container log."
   fi
   rm -rf "$tmp"
@@ -283,10 +294,11 @@ self_delete() {
   if [[ -s "$STATE/claude.out" && ( -z "$newest" || "$STATE/claude.out" -nt "$newest" ) ]]; then
     save_claude_out term
   fi
+  # The upload needs no login (it carries its own SAS); the login is for the delete below.
+  note=$(upload_transcripts)
+  post_trace "$note"
   { az login --identity ${AZURE_CLIENT_ID:+--username "$AZURE_CLIENT_ID"} >/dev/null 2>&1 \
       || az login --identity >/dev/null 2>&1; } && mi_ok=1
-  note=$(upload_transcripts "$mi_ok")
-  post_trace "$note"
 
   # Escape hatch for debugging a failing run: the container is the only place the full log exists
   # (ACI keeps 16 KB after stop, and nothing at all once the group is deleted).
@@ -456,7 +468,7 @@ run_claude() {
   # kill. A command substitution here would make the whole run uninterruptible.
   # Without GH_TOKEN (gh and git get it from $STATE/gh_token through the repo guard) or the spec
   # (already unset above; stripped here too so no later change can hand it back).
-  env -u GH_TOKEN -u AUTODEV_SPEC claude "${args[@]}" >"$STATE/claude.out" 2>>"$LOG" &
+  env -u GH_TOKEN -u AUTODEV_SPEC -u AUTODEV_TRANSCRIPTS_SAS claude "${args[@]}" >"$STATE/claude.out" 2>>"$LOG" &
   cpid=$!; echo "$cpid" >"$STATE/claude.pid"
   wait "$cpid"; rc=$?
   rm -f "$STATE/claude.pid"
