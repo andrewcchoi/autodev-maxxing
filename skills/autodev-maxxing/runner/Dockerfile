@@ -129,10 +129,13 @@ RUN set -e; \
     echo "advertising planners: $actual"
 
 # ── runner ─────────────────────────────────────────────────────────────────────────────────────
-COPY --chown=autodev:autodev entrypoint.sh bootstrap-project.sh heartbeat.sh repo-guard.sh \
+COPY --chown=autodev:autodev entrypoint.sh bootstrap-project.sh heartbeat.sh repo-guard.sh trace.sh \
      claude-settings.json /opt/autodev/
 COPY --chown=autodev:autodev hooks/ /opt/autodev/hooks/
-RUN chmod 0755 /opt/autodev/*.sh /opt/autodev/hooks/*.sh
+# trace.sh is asserted because self_delete only logs a warning when it is missing: a build that
+# dropped it would ship runs that silently leave no trace.
+RUN chmod 0755 /opt/autodev/*.sh /opt/autodev/hooks/*.sh \
+ && test -x /opt/autodev/trace.sh
 
 HEALTHCHECK --interval=60s --timeout=10s --start-period=120s \
   CMD test -f /home/autodev/state/status.json || exit 1
