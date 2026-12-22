@@ -24,7 +24,9 @@ mkdir -p "$STATE" "$WORK"
 : >"$STATE/events.jsonl"
 # Copy every tool-call event into the container log as it happens. The status comment samples only
 # 5 calls a minute, so `az container logs` is the only full live record while the run is up.
-tail -n0 -F "$STATE/events.jsonl" 2>/dev/null | sed -u 's/^/EVENT /' >&2 &
+# events.stream, not events.jsonl: the hook trims the latter, and tail -F would replay it.
+: >"$STATE/events.stream"
+tail -n0 -F "$STATE/events.stream" 2>/dev/null | sed -u 's/^/EVENT /' >&2 &
 
 trap 'exit 0' EXIT                      # the exit-0 invariant, enforced structurally
 
@@ -201,9 +203,16 @@ upload_transcripts() {
   tmp=$(mktemp -d) || { log "warn: mktemp failed — transcripts not uploaded"; echo "**Transcripts upload:** FAILED (no temp dir)."; return 0; }
   mkdir -p "$tmp/t"
   cp -r "${CLAUDE_CONFIG_DIR:-/home/autodev/.claude}/projects" "$tmp/t/" 2>/dev/null
-  cp "$STATE/events.jsonl" "$STATE/session.log" "$STATE"/claude-*.out "$tmp/t/" 2>/dev/null
-  # Redact a copy: transcripts hold every command and tool result, tokens included.
-  find "$tmp/t" -type f -exec sed -E -i "$(scrub_expr)" {} + 2>/dev/null
+  cp "$STATE/events.jsonl" "$STATE/events.stream" "$STATE/session.log" "$STATE"/claude-*.out "$tmp/t/" 2>/dev/null
+  # Redact a copy: transcripts hold every command and tool result, tokens included. If redaction
+  # fails (e.g. a token that breaks the sed script), nothing is uploaded.
+  if ! sed -E "$(scrub_expr)" </dev/null >/dev/null 2>&1 \
+     || ! find "$tmp/t" -type f -exec sed -E -i "$(scrub_expr)" {} + 2>>"$LOG"; then
+    rm -rf "$tmp"
+    log "warn: could not redact the transcripts — not uploaded"
+    echo "**Transcripts upload:** not uploaded — redaction failed."
+    return 0
+  fi
   blob="$RUN_ID/transcripts.tar.gz"
   if tar -czf "$tmp/transcripts.tar.gz" -C "$tmp/t" . 2>>"$LOG" \
      && timeout 300 az storage blob upload --auth-mode login --account-name "$acct" --container-name "$cont" \
@@ -244,7 +253,13 @@ $1}"
 self_delete() {
   (( SELF_DELETE_RAN )) && return 0
   SELF_DELETE_RAN=1
-  local mi_ok=0 note
+  local mi_ok=0 note newest
+  # A TERM during `wait` in run_claude never returns there, so the call that was running (usually
+  # the costliest) would be missing from the trace. Save it unless it was already saved.
+  newest=$(ls -t "$STATE"/claude-*.out 2>/dev/null | head -1)
+  if [[ -s "$STATE/claude.out" && ( -z "$newest" || "$STATE/claude.out" -nt "$newest" ) ]]; then
+    save_claude_out term
+  fi
   { az login --identity ${AZURE_CLIENT_ID:+--username "$AZURE_CLIENT_ID"} >/dev/null 2>&1 \
       || az login --identity >/dev/null 2>&1; } && mi_ok=1
   note=$(upload_transcripts "$mi_ok")
@@ -391,7 +406,16 @@ log "provider ok"
 
 /opt/autodev/heartbeat.sh "$STATE" "$REPO" "$RUN_ID" & HB_PID=$!
 
-# ── claude driver ──────────────────────────────────────────────────────────────────────────────
+# ── claude driver ──
+# claude.out is overwritten by the next call; the trace reports cost/turns/models for each one, so
+# each result is kept as claude-<HHMMSS>-rc<rc>.out (with a -N suffix when that name is taken).
+save_claude_out() {
+  local base dest n=1
+  base="$STATE/claude-$(date -u +%H%M%S)-rc$1"; dest="$base.out"
+  while [[ -e "$dest" ]]; do n=$((n + 1)); dest="$base-$n.out"; done
+  cp "$STATE/claude.out" "$dest" 2>/dev/null
+}
+────────────────────────────────────────────────────────────────────────────
 SESSION=""
 run_claude() {
   local prompt="$1" resume="${2:-}" out remaining rc cpid
@@ -411,8 +435,7 @@ run_claude() {
   cpid=$!; echo "$cpid" >"$STATE/claude.pid"
   wait "$cpid"; rc=$?
   rm -f "$STATE/claude.pid"
-  # claude.out is overwritten by the next call; the trace reports cost/turns/models for each one.
-  cp "$STATE/claude.out" "$STATE/claude-$(date -u +%H%M%S)-rc$rc.out" 2>/dev/null
+  save_claude_out "$rc"
   out=$(tail -1 "$STATE/claude.out" 2>/dev/null)
 
   if (( rc != 0 )); then

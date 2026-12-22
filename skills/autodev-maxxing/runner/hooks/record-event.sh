@@ -42,8 +42,13 @@ summary=$(sed -E 's/(github_pat_|ghp_|ghs_|gho_|ghu_|ghr_)[A-Za-z0-9_]{20,}/<red
                   s#://[^/@ ]+:[^/@ ]+@#://<redacted>@#g' <<<"${summary//$'\n'/ }")
 summary=$(printf '%.140s' "$summary")
 
-jq -cn --arg t "$(date -u +%H:%M:%SZ)" --arg k "$tool" --arg s "$summary" \
-  '{t:$t,kind:$k,summary:$s}' >>"$EVENTS" 2>/dev/null
+line=$(jq -cn --arg t "$(date -u +%H:%M:%SZ)" --arg k "$tool" --arg s "$summary" '{t:$t,kind:$k,summary:$s}' 2>/dev/null)
+if [[ -n "$line" ]]; then
+  printf '%s\n' "$line" >>"$EVENTS"
+  # events.stream is never trimmed: the entrypoint tails it into the container log, and tail -F
+  # re-reads a trimmed (replaced) file from the start, replaying ~2000 old events each time.
+  printf '%s\n' "$line" >>"$STATE/events.stream"
+fi
 
 # Progress signal for the stall watchdog. Deliberately broad: a false positive delays the watchdog by
 # one interval, whereas a miss force-lands a healthy run. `make check`, `./gradlew build`, `tox` and

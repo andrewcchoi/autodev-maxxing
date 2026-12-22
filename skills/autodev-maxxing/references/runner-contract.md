@@ -177,7 +177,7 @@ report. A hook fires whether or not the model remembers to narrate, which is exa
 unattended run needs.
 
 Each event is also copied to the container log as it happens, as a line `EVENT {"t":…,"kind":…,
-"summary":…}` (a `tail -F` started before BOOTSTRAP). The status comment samples only the last 5
+"summary":…}` (a `tail -F` of `events.stream`, an untrimmed copy, started before BOOTSTRAP). The status comment samples only the last 5
 calls a minute, so `scripts/logs.sh` is the only full live record while the run is up. Summaries:
 `Bash` → the command, `Read`/`Edit`/`Write` → the path, `Grep`/`Glob` → the pattern, `Agent`/`Task`
 → `<subagent_type>: <description>`, `Skill` → the skill name; a call made inside a subagent is
@@ -185,7 +185,9 @@ prefixed `[in <agent_type>] `. All are redacted and cut to 140 chars; the file i
 lines.
 
 **`claude-<HHMMSS>-rc<rc>.out`** — a copy of each `claude -p` result (`claude.out` is overwritten by
-the next call). The trace reads cost, turns, duration and `modelUsage` from these.
+the next call; a `-N` suffix keeps two results from the same second apart). A call cut off by SIGTERM
+is saved by `self_delete` as `rcterm`. The trace reads cost, turns, duration and `modelUsage` from
+these.
 
 **`heartbeat.log`** — last N heartbeat results, so a failing heartbeat is itself diagnosable.
 
@@ -276,7 +278,7 @@ goes through `self_delete`, which runs at most once and does, in order:
 
 1. **MI login**, once (`az login --identity`).
 2. **Transcripts upload**, only when `azure.transcripts` is set: a redacted copy of the projects
-   folder, `events.jsonl`, `session.log` and `claude-*.out` goes into one tar.gz, uploaded to
+   folder, `events.jsonl`, `events.stream`, `session.log` and `claude-*.out` goes into one tar.gz, uploaded to
    `<container>/<run_id>/transcripts.tar.gz` with `az storage blob upload --auth-mode login` as the
    run's managed identity. Invalid names, a failed login or a failed upload log a `warn:` line and
    add a note to the trace; they never fail the run. Fetch it with `scripts/transcripts.sh --spec

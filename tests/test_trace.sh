@@ -60,6 +60,18 @@ out=$(GH_TOKEN="$secret" bash "$TRACE" "$STATE")
 for t in "$pat" "$ghpat" "$ant" "u:p@" "$secret"; do assert_not_contains "redacts ${t:0:12}" "$out" "$t"; done
 assert_contains "redaction marker" "$out" "<redacted>"
 
+# A token straddling the 100-char description cut must still be redacted (scrub before cutting).
+edge="$(printf 'e%.0s' {1..90}) ghp_$(printf 'f%.0s' {1..36})"
+asst claude-opus-5-5 "[$(use Agent "$(jq -cn --arg d "$edge" '{subagent_type:"x",description:$d}')")]" >>"$M"
+out=$(bash "$TRACE" "$STATE")
+assert_not_contains "token at the cut boundary redacted" "$out" "ghp_ffff"
+
+# An empty result file (claude killed mid-call) still gets a line.
+: >"$STATE/claude-235959-rc143.out"
+out=$(bash "$TRACE" "$STATE")
+assert_contains "empty result listed" "$out" "- claude-235959-rc143: no result"
+rm -f "$STATE/claude-235959-rc143.out"
+
 # Cap below GitHub's 65536-char comment limit, with a visible marker.
 for i in $(seq 1 800); do
   asst claude-opus-5-5 "[$(use Agent "$(jq -cn --arg d "$(printf 'd%.0s' {1..95}) $i" '{subagent_type:"x",description:$d}')")]"

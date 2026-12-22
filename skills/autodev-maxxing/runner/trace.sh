@@ -22,8 +22,10 @@ uses() {  # tool_use blocks of the given files, one compact JSON object each
   jq -c 'select(.type=="assistant") | .message.content[]? | select(.type=="tool_use")
          | {name, st: .input.subagent_type, d: .input.description, sk: .input.skill}' "$@" 2>/dev/null
 }
+# Scrub before cutting to 100 chars: a cut through a token leaves a fragment no pattern matches.
 agents() { uses "$@" | jq -r 'select(.name=="Agent" or .name=="Task")
-  | "- `" + (.st // "general-purpose") + "`: " + ((.d // "") | gsub("\n"; " ") | .[0:100])'; }
+  | "- `" + (.st // "general-purpose") + "`: " + ((.d // "") | gsub("\n"; " "))' | scrub \
+  | sed -E 's/^(- `[^`]*`: .{0,100}).*/\1/'; }
 skills() { uses "$@" | jq -r 'select(.name=="Skill") | "- " + (.sk // "?")'; }
 # "Bash 12, Read 7" — most used first.
 tools()  { uses "$@" | jq -r .name | sort | uniq -c | sort -rn | awk '{printf "%s%s %s", (NR>1?", ":""), $2, $1}'; }
@@ -69,14 +71,17 @@ body=$({
   echo
   echo "**Each claude -p call:**"
   n=0
-  for o in "$STATE"/claude-*.out; do
+  # Oldest first by mtime: the HHMMSS names do not sort across midnight UTC.
+  while IFS= read -r o; do
     [[ -f "$o" ]] || continue
     n=$((n + 1))
+    # Empty: claude was killed before it printed a result.
+    [[ -s "$o" ]] || { echo "- $(basename "$o" .out): no result (killed mid-call?)"; continue; }
     tail -1 "$o" | jq -r --arg n "$(basename "$o" .out)" '"- " + $n + ": $" + ((.total_cost_usd // 0) * 100 | round / 100 | tostring)
       + ", " + ((.num_turns // 0) | tostring) + " turns, " + ((.duration_ms // 0) / 60000 | floor | tostring) + " min; "
       + ((.modelUsage // {}) | to_entries | map(.key + " $" + ((.value.costUSD // 0) * 100 | round / 100 | tostring)) | join(", "))' \
       2>/dev/null || echo "- $(basename "$o" .out): result not JSON"
-  done
+  done < <(ls -tr "$STATE"/claude-*.out 2>/dev/null)
   (( n )) || echo "- none"
 } | scrub)
 

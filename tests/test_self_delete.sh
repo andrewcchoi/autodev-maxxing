@@ -3,7 +3,7 @@
 source "$(dirname "$0")/lib.sh"
 mk_stubs
 EP="$RUNNER/entrypoint.sh"
-FNS=$(extract_fn "$EP" scrub_expr scrub log jqs upload_transcripts post_trace self_delete)
+FNS=$(extract_fn "$EP" scrub_expr scrub log jqs save_claude_out upload_transcripts post_trace self_delete)
 for f in scrub log jqs upload_transcripts post_trace self_delete; do
   assert_true "extracted $f" grep -q "^$f() *{" <<<"$FNS"
 done
@@ -160,6 +160,27 @@ with_transcripts() {  # spec field + a small transcript tree carrying planted se
   self_delete
   assert_eq "no MI login: no az storage call" 0 "$(grep -c '^az storage' "$STUB_LOG")"
   assert_contains "no MI login: trace notes the skip" "$(first_comment)" "skipped"
+)
+
+( new_case killed_mid_call
+  echo '{"total_cost_usd":2.5,"num_turns":3}' >"$STATE/claude.out"
+  self_delete
+  assert_true "SIGTERM mid-call: result saved for the trace" test -n "$(find "$STATE" -name 'claude-*-rcterm.out')"
+  assert_contains "SIGTERM mid-call: listed in the trace" "$(first_comment)" "rcterm"
+)
+( new_case already_saved
+  echo '{"total_cost_usd":1}' >"$STATE/claude.out"; sleep 0.05
+  cp "$STATE/claude.out" "$STATE/claude-101500-rc0.out"
+  self_delete
+  assert_eq "already saved: not saved twice" 0 "$(find "$STATE" -name 'claude-*-rcterm.out' | wc -l)"
+)
+( new_case scrub_broken
+  export GH_TOKEN='abc#defghij'
+  with_transcripts "$TRANSCRIPTS"
+  self_delete
+  assert_eq "redaction fails: nothing uploaded" 0 "$(grep -c '^az storage' "$STUB_LOG")"
+  assert_contains "redaction fails: trace notes it" "$(first_comment)" "not uploaded"
+  assert_eq "redaction fails: still deleted" 1 "$(deleted)"
 )
 
 # Every path that ends the run reaches self_delete.
