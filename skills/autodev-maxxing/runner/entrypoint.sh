@@ -17,6 +17,8 @@ readonly STATE="$HOME_DIR/state"        # outside the worktree so `git add -A` c
 readonly LOG="$STATE/session.log"
 readonly PLUGINS=/opt/autodev/plugins
 readonly PLANNERS=/opt/autodev/planners  # one <name>.txt + <name>.plugins per planner this image carries
+readonly TRACE_SH=/opt/autodev/trace.sh TRACE_TIMEOUT=120
+readonly DELETE_WAIT=5                  # lets `az container delete` get its request out before we exit
 
 mkdir -p "$STATE" "$WORK"
 : >"$STATE/events.jsonl"
@@ -72,6 +74,7 @@ PLANNER=$(jqs '.plan.planner')
 
 STARTED_AT=$(date -u +%FT%TZ)
 PHASE=BOOTSTRAP; ISSUE=""; PR_URL=""; SPENT=0; COMMITS=0; FAIL_REASON=""; LANDED=0; HB_PID=""
+TRACE_POSTED=0; SELF_DELETE_RAN=0
 echo $$ >"$STATE/main.pid"   # the heartbeat signals this to request a graceful stop (see below)
 export GH_TOKEN GIT_TERMINAL_PROMPT=0
 
@@ -176,19 +179,52 @@ Reason: ${FAIL_REASON:-cap exceeded or signal received}" >>"$LOG" 2>&1; then
   exit 0
 }
 
+# Optional upload of the full transcripts; filled in by the transcripts feature. Prints a one-line
+# note for the trace and always returns 0.
+upload_transcripts() { return 0; }
+
+# Posts the "## Trace" comment at most once. Best-effort by design: it runs on the way to the delete,
+# so every failure is a log line and a fallback body, never a reason to stop.
+post_trace() {
+  (( TRACE_POSTED )) && return 0
+  TRACE_POSTED=1
+  [[ -n "$ISSUE" ]] || { log "warn: no issue to post the trace into"; return 0; }
+  local body
+  if ! body=$(timeout "$TRACE_TIMEOUT" "$TRACE_SH" "$STATE" "${1:-}" 2>>"$LOG" | scrub) \
+     || [[ "$body" != "## Trace"* ]]; then
+    log "warn: trace.sh failed or timed out — posting a fallback trace"
+    body="## Trace
+_trace.sh failed or timed out; nothing more was recorded._${1:+
+
+$1}"
+  fi
+  timeout 60 gh issue comment "$ISSUE" --repo "$REPO" --body "$body" >/dev/null 2>>"$LOG" \
+    || log "warn: could not post the trace comment"
+  return 0
+}
+
+# Every path that ends the run lands here (DONE, force_land, SIGTERM/SIGINT via force_land). Order:
+# MI login once → transcripts upload → trace → delete. The trace is posted before the delete decision
+# so it exists even when the delete cannot happen; nothing before the delete can stop it.
 self_delete() {
+  (( SELF_DELETE_RAN )) && return 0
+  SELF_DELETE_RAN=1
+  local mi_ok=0 note
+  { az login --identity ${AZURE_CLIENT_ID:+--username "$AZURE_CLIENT_ID"} >/dev/null 2>&1 \
+      || az login --identity >/dev/null 2>&1; } && mi_ok=1
+  note=$(upload_transcripts "$mi_ok")
+  post_trace "$note"
+
   # Escape hatch for debugging a failing run: the container is the only place the full log exists
   # (ACI keeps 16 KB after stop, and nothing at all once the group is deleted).
   if [[ "${AUTODEV_NO_SELF_DELETE:-0}" == "1" ]]; then
     log "AUTODEV_NO_SELF_DELETE=1 — leaving the container group up for inspection. DELETE IT MANUALLY."
     return 0
   fi
+  (( mi_ok )) || { log "warn: MI login failed — container will NOT self-delete (reaper will catch it)"; return 0; }
   log "self-deleting $CG"
-  az login --identity ${AZURE_CLIENT_ID:+--username "$AZURE_CLIENT_ID"} >/dev/null 2>&1 \
-    || az login --identity >/dev/null 2>&1 \
-    || { log "warn: MI login failed — container will NOT self-delete (reaper will catch it)"; return 0; }
   az container delete --resource-group "$RG" --name "$CG" --yes >/dev/null 2>&1 &
-  sleep 5
+  sleep "$DELETE_WAIT"
 }
 
 trap 'FAIL_REASON="received SIGTERM"; force_land' TERM
