@@ -13,6 +13,7 @@ Verified end to end on 2026-08-09 against a Basic-SKU ACR in `eastus2`.
 - [5. Model provider](#5-model-provider)
 - [6. GitHub token](#6-github-token)
 - [7. Verify](#7-verify)
+- [Optional: full transcripts](#optional-full-transcripts)
 
 ## 1. Resource group
 
@@ -181,3 +182,56 @@ path is gitignored first.
 
 Everything must be PASS before the first launch. The self-delete identity check in particular is not
 optional — it is the difference between a run that costs cents and one that costs until you notice.
+
+If you set up transcripts (below), add `--transcripts-account "$ST" --transcripts-container
+autodev-transcripts` to that command.
+
+## Optional: full transcripts
+
+Every run posts a `## Trace` comment on its issue — a summary of subagents, skills, tool calls,
+models and cost per `claude -p` call. The transcripts it is built from are deleted with the container.
+To keep them, give runs a private blob container and set `azure.transcripts` in the spec:
+
+```jsonc
+"azure": { …, "transcripts": { "account": "<storage account>", "container": "autodev-transcripts" } }
+```
+
+The runner then uploads one redacted `transcripts.tar.gz` per run to `<container>/<run_id>/` with
+`--auth-mode login` as the UAMI, just before it self-deletes. Leave the field out and nothing is
+uploaded and none of this is needed. A failed upload is a warning plus a note in the trace, never a
+failed run.
+
+```bash
+ST=stautodevtx$RANDOM   # globally unique, 3-24 lowercase letters/digits
+az storage account create -n "$ST" -g "$RG" -l "$LOC" --sku Standard_LRS --kind StorageV2 \
+  --allow-blob-public-access false --min-tls-version TLS1_2 -o none
+# Created through the control plane, so it works before anyone holds a data role.
+az storage container-rm create --storage-account "$ST" -g "$RG" -n autodev-transcripts \
+  --public-access off -o none
+
+SCOPE="$(az storage account show -n "$ST" -g "$RG" --query id -o tsv | tr -d '\r')/blobServices/default/containers/autodev-transcripts"
+# The runner writes as the UAMI. Data-plane role: Owner/Contributor grant no blob access under
+# --auth-mode login.
+az role assignment create --assignee "$PRINCIPAL" --role "Storage Blob Data Contributor" --scope "$SCOPE" -o none
+# You read on the laptop with scripts/transcripts.sh, as yourself.
+az role assignment create --assignee "$(az ad signed-in-user show --query id -o tsv | tr -d '\r')" \
+  --role "Storage Blob Data Reader" --scope "$SCOPE" -o none
+
+# Transcripts hold every command and file the run read; do not keep them forever.
+cat >/tmp/autodev-lifecycle.json <<'JSON'
+{ "rules": [ { "enabled": true, "name": "expire-autodev-transcripts", "type": "Lifecycle",
+  "definition": {
+    "filters": { "blobTypes": ["blockBlob"], "prefixMatch": ["autodev-transcripts/"] },
+    "actions": { "baseBlob": { "delete": { "daysAfterModificationGreaterThan": 30 } } } } } ] }
+JSON
+az storage account management-policy create --account-name "$ST" -g "$RG" \
+  --policy @/tmp/autodev-lifecycle.json -o none
+```
+
+Role assignments take a few minutes to reach the data plane. Preflight with `--transcripts-account`
+/ `--transcripts-container` checks the UAMI's role at container scope (inherited assignments count).
+After a run, fetch and unpack its transcripts with:
+
+```bash
+scripts/transcripts.sh --spec ~/.autodev/runs/<runid>/spec.json    # → <spec dir>/transcripts-<runid>/
+```

@@ -10,7 +10,9 @@ the platform's own quirks masquerade as agent failures.
 | GitHub issue — status comment | **yes** | last known phase, task, test state, spend |
 | GitHub issue — milestone comments | **yes** | the timeline: what phase was reached, what broke |
 | GitHub branch / draft PR | **yes** | what work actually landed |
-| `az container logs` | **16 KB / 1,000 lines only** | last gasp, if you catch it |
+| GitHub issue — `## Trace` comment | **yes** | posted by every run just before self-delete: subagents (`Agent`/`Task` calls, main vs inside subagents), skills loaded, tool counts, models, cost/turns/minutes per `claude -p` call |
+| `transcripts.tar.gz` blob | **yes**, if `azure.transcripts` is set | the full session transcripts, subagents included: `scripts/transcripts.sh --spec <spec>` |
+| `az container logs` / `scripts/logs.sh` | **16 KB / 1,000 lines only** | last gasp, if you catch it; while running, an `EVENT {…}` line per tool call |
 | `az container show` | until deleted | exit code, restart count, events |
 
 ACI keeps 4 MB of log while running and **16 KB or 1,000 lines** once stopped. Both are hard limits.
@@ -23,6 +25,16 @@ az container show -g rg-autodev -n autodev-<runid> \
             exit:containers[0].instanceView.currentState.exitCode,
             events:containers[0].instanceView.events[-5:].[message]}' -o json
 ```
+
+`scripts/logs.sh --spec <spec>` wraps `az container logs` and, when the Windows az CLI crashes on
+non-ASCII log text (`UnicodeEncodeError: 'charmap' codec…`), falls back to the ARM REST logs API.
+`grep '^EVENT '` on its output gives every tool call so far, which the status comment (5 calls a
+minute) never shows.
+
+No `## Trace` comment usually means the container died before `self_delete` (OOM, hard crash). A
+trace that says "trace.sh failed or timed out" means the comment was posted but the summary was not
+built — check the log for the `warn:` line. "Transcripts upload: upload FAILED" is almost always a
+missing **Storage Blob Data Contributor** for the UAMI on the container; preflight checks it.
 
 ## Symptom → cause
 

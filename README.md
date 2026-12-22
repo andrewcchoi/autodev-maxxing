@@ -72,6 +72,10 @@ orphaned Azure bill, or work that happened and then evaporated.
   immediately after cloning.
 - **A repo guard confines writes** to the target repo, enforced by a git hook rather than trusting
   the agent's own restraint.
+- **Every run leaves a trace.** Before it deletes itself the container posts a `## Trace` comment:
+  which subagents ran, which skills loaded, tool counts, models, and the cost of each `claude -p`
+  call. Optionally it also uploads the full transcripts to a private blob container
+  (`azure.transcripts`), fetched with `scripts/transcripts.sh`.
 - **Preflight fails closed.** Write permissions are verified with non-destructive probes that create
   nothing; anything inconclusive refuses the launch.
 

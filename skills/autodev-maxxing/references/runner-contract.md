@@ -13,6 +13,7 @@ Everything the laptop and the container agree on. The run spec is the *only* cha
 - [Toolchain detection](#toolchain-detection)
 - [Caps and the watchdog](#caps-and-the-watchdog)
 - [Force-land](#force-land)
+- [Trace and transcripts](#trace-and-transcripts)
 
 ## Run spec schema
 
@@ -62,7 +63,11 @@ Written to `/tmp/autodev/<runid>/spec.json` on the laptop, passed to the contain
     "uami_resource_id": "/subscriptions/.../userAssignedIdentities/uami-autodev",
     "image": "<registry>.azurecr.io/autodev-runner:7",
     "cpu": 4,
-    "memory_gb": 16
+    "memory_gb": 16,
+    "transcripts": {                       // OPTIONAL; absent = no upload, nothing else required
+      "account": "stautodevtx",            // storage account, ^[a-z0-9]{3,24}$
+      "container": "autodev-transcripts"   // private blob container, ^[a-z0-9][a-z0-9-]{2,62}$
+    }
   },
   "plan": {
     "issue_number": null,                  // filled in by the container once it files the plan
@@ -97,6 +102,13 @@ that image, so an incomplete build fails `docker build` instead of a run.
 Adding a planner is therefore additive — drop two files into the build context. The entrypoint,
 the rails and the phase machine do not change, which is the point: the planner must never be a reason
 to fork the machinery that self-deletes the container.
+
+### `azure.transcripts`
+
+Optional. When set, the runner uploads the full session transcripts just before it self-deletes —
+see [Trace and transcripts](#trace-and-transcripts). When absent nothing is uploaded and nothing new
+is required: no storage account, no role, no preflight flags. One-time setup is in
+`azure-setup.md` → *Optional: full transcripts*.
 
 ## Environment the container receives
 
@@ -163,6 +175,17 @@ force-land's `git add -A` cannot sweep runner state into a commit. The entrypoin
 **`events.jsonl`** — append-only, written by a `PostToolUse` hook rather than by Claude choosing to
 report. A hook fires whether or not the model remembers to narrate, which is exactly the property an
 unattended run needs.
+
+Each event is also copied to the container log as it happens, as a line `EVENT {"t":…,"kind":…,
+"summary":…}` (a `tail -F` started before BOOTSTRAP). The status comment samples only the last 5
+calls a minute, so `scripts/logs.sh` is the only full live record while the run is up. Summaries:
+`Bash` → the command, `Read`/`Edit`/`Write` → the path, `Grep`/`Glob` → the pattern, `Agent`/`Task`
+→ `<subagent_type>: <description>`, `Skill` → the skill name; a call made inside a subagent is
+prefixed `[in <agent_type>] `. All are redacted and cut to 140 chars; the file is capped at 5000
+lines.
+
+**`claude-<HHMMSS>-rc<rc>.out`** — a copy of each `claude -p` result (`claude.out` is overwritten by
+the next call). The trace reads cost, turns, duration and `modelUsage` from these.
 
 **`heartbeat.log`** — last N heartbeat results, so a failing heartbeat is itself diagnosable.
 
@@ -238,7 +261,45 @@ Reachable from any phase, and the reason nothing is ever lost:
    50 events, and the tail of the session log
 4. Post the post-mortem as a final issue comment — **this happens before the container exits**,
    because afterwards only 16 KB of log survives
-5. `az container delete --yes` via the UAMI
+5. `self_delete`: post the `## Trace` comment (and, if configured, upload the transcripts), then
+   `az container delete --yes` via the UAMI — see below
 6. **`exit 0`** — never nonzero, or ACI may restart the container and re-run the agent
 
 Step 4 before step 5 is not stylistic. It is the only durable record.
+
+## Trace and transcripts
+
+The transcripts under `$CLAUDE_CONFIG_DIR/projects/` are the only record of what the run's Claude
+sessions did — which subagents ran, which skills loaded, which models answered — and they are deleted
+with the container. So every path that ends the run (DONE, force-land, SIGTERM/SIGINT via force-land)
+goes through `self_delete`, which runs at most once and does, in order:
+
+1. **MI login**, once (`az login --identity`).
+2. **Transcripts upload**, only when `azure.transcripts` is set: a redacted copy of the projects
+   folder, `events.jsonl`, `session.log` and `claude-*.out` goes into one tar.gz, uploaded to
+   `<container>/<run_id>/transcripts.tar.gz` with `az storage blob upload --auth-mode login` as the
+   run's managed identity. Invalid names, a failed login or a failed upload log a `warn:` line and
+   add a note to the trace; they never fail the run. Fetch it with `scripts/transcripts.sh --spec
+   <spec.json>`.
+3. **Trace comment**: `runner/trace.sh` (under a 120 s timeout, output scrubbed) builds a `## Trace`
+   issue comment, posted once. If it fails or times out a one-line fallback `## Trace` is posted.
+4. **Delete** — unless `AUTODEV_NO_SELF_DELETE=1` or the MI login failed (warned; the reaper catches
+   it).
+
+Nothing in steps 1–3 can stop step 4 or the exit-0 invariant: each failure is a log line.
+
+The `## Trace` comment has these sections:
+
+| Section | From |
+|---|---|
+| Claude Code version | `claude --version` |
+| Transcripts: N main / M subagent files, sidechain messages | `projects/<cwd-slug>/<session>.jsonl` vs `…/<session>/subagents/agent-<id>.jsonl` |
+| Agent/Task calls from the main sessions / from inside subagents | `tool_use` blocks named `Agent` (older `Task`): `` `subagent_type`: description `` |
+| Skills loaded | `tool_use` blocks named `Skill` |
+| Tool calls, main sessions / subagents | counts per tool name |
+| Models | `.message.model` counts, main vs subagents |
+| Each claude -p call | `claude-<HHMMSS>-rc<rc>.out`: cost, turns, minutes, cost per model |
+| Transcripts upload | where the tarball went, or why it did not |
+
+Token shapes (`github_pat_`, `ghp_/ghs_/gho_/ghu_/ghr_`, `sk-ant-`, URL `user:pass@`, the run's own
+`GH_TOKEN`) are redacted, and the comment is capped at 60000 chars (GitHub's limit is 65536).

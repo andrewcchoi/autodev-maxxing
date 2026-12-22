@@ -94,6 +94,8 @@ actually honour.
 
 ```bash
 scripts/preflight.sh --repo <owner/name> --branch <branch> --image <ref> --planner <name>
+# when the spec sets azure.transcripts, also:
+#   --transcripts-account <account> --transcripts-container <container>
 ```
 
 This is the gate. It verifies, and reports pass/fail per line:
@@ -110,6 +112,8 @@ This is the gate. It verifies, and reports pass/fail per line:
 - The target repo exists and the branch is free
 - Which model provider is live (Foundry deployment reachable, or API key fallback)
 - Regional quota for the requested vCPU/memory
+- Only with `--transcripts-account`/`--transcripts-container`: the UAMI holds Storage Blob Data
+  Contributor on that container, so the optional transcripts upload will work
 
 **Never launch on a failed preflight.** Fix the finding or tell the user what they need to do. A run
 that starts without a working self-delete path is the single most expensive failure available here.
@@ -149,6 +153,8 @@ not the other way around.
 | "kill it" / "stop the run" | `scripts/teardown.sh --spec <spec>` — force-lands work first, then deletes |
 | "set up autodev" / first ever run | `references/azure-setup.md` — one-time infra |
 | a run failed and you must diagnose | `references/troubleshooting.md` — ACI-specific failure modes |
+| "what did the run actually do" / "did it use subagents" | the `## Trace` comment on the run's issue (subagents, skills, tools, models, cost per `claude -p` call); full transcripts, if `azure.transcripts` was set: `scripts/transcripts.sh --spec <spec>` |
+| "show me the live log" | `scripts/logs.sh --spec <spec>` — `EVENT ` lines are every tool call so far |
 
 ## Facts that constrain the design
 
