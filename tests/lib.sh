@@ -8,6 +8,11 @@ RUNNER="$SKILL/runner"
 SCRIPTS="$SKILL/scripts"
 _FAILED=0
 
+# Tests run inside a live runner container, whose env carries the real spec, PAT and identity. A test
+# that reaches real code with those set can push, comment or self-delete for real (it happened once:
+# an eval of the whole entrypoint force-landed the run). Strip them before anything else runs.
+unset AUTODEV_SPEC GH_TOKEN GITHUB_TOKEN GH_REPO AZURE_CLIENT_ID AUTODEV_NO_SELF_DELETE
+
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1"; _FAILED=1; }
 
