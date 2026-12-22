@@ -11,6 +11,7 @@ set -uo pipefail
 
 REPO="" BRANCH="" RG="rg-autodev" IMAGE="" UAMI="" CPU=4 MEM=16 LOC="eastus2" PROVIDER="auto" FOUNDRY_ACCT=""
 PLANNER="superpowers"   # must match spec.plan.planner; the one field whose valid values depend on the image
+TX_ACCT="" TX_CONT=""   # spec azure.transcripts {account, container}; both or neither
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --repo) REPO="$2"; shift 2 ;;
@@ -24,6 +25,8 @@ while [[ $# -gt 0 ]]; do
     --location) LOC="$2"; shift 2 ;;
     --provider) PROVIDER="$2"; shift 2 ;;
     --foundry-account) FOUNDRY_ACCT="$2"; shift 2 ;;
+    --transcripts-account) TX_ACCT="$2"; shift 2 ;;
+    --transcripts-container) TX_CONT="$2"; shift 2 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -127,6 +130,32 @@ if [[ -n "$UAMI" ]]; then
   fi
 else
   fail "--uami not supplied — self-delete is impossible without it"
+fi
+
+# ── transcripts upload (optional) ──────────────────────────────────────────────────────────────
+# Only when the spec sets azure.transcripts. A missing role does not break the run (the upload only
+# warns), but it silently loses the one full record of what the run did, so it blocks here.
+# Data-plane roles only: control-plane Owner/Contributor grant nothing under --auth-mode login.
+if [[ -n "$TX_ACCT" || -n "$TX_CONT" ]]; then
+  sect "Transcripts upload"
+  if [[ -z "$TX_ACCT" || -z "$TX_CONT" ]]; then
+    fail "pass both --transcripts-account and --transcripts-container (spec azure.transcripts needs both)"
+  elif [[ -z "${PRINCIPAL:-}" ]]; then
+    fail "no resolvable --uami — the upload runs as the UAMI, so its role cannot be checked"
+  elif ! ACCT_ID=$(az storage account show -n "$TX_ACCT" --query id -o tsv 2>/dev/null | tr -d '\r') || [[ -z "$ACCT_ID" ]]; then
+    fail "storage account $TX_ACCT not found (or not visible to you) — see references/azure-setup.md"
+  else
+    tx_scope="$ACCT_ID/blobServices/default/containers/$TX_CONT"
+    roles=$(az role assignment list --assignee "$PRINCIPAL" --scope "$tx_scope" --include-inherited \
+         --query "[?roleDefinitionName=='Storage Blob Data Contributor' || roleDefinitionName=='Storage Blob Data Owner'].roleDefinitionName" \
+         -o tsv 2>/dev/null | tr -d '\r')
+    if [[ -n "$roles" ]]; then
+      pass "UAMI holds $(head -1 <<<"$roles") on $TX_ACCT/$TX_CONT — transcripts will upload"
+    else
+      fail "UAMI lacks Storage Blob Data Contributor on $TX_ACCT/$TX_CONT; the upload would fail. Fix:
+          az role assignment create --assignee $PRINCIPAL --role \"Storage Blob Data Contributor\" --scope $tx_scope"
+    fi
+  fi
 fi
 
 # ── github ─────────────────────────────────────────────────────────────────────────────────────
