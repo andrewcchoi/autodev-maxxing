@@ -415,7 +415,7 @@ save_claude_out() {
   while [[ -e "$dest" ]]; do n=$((n + 1)); dest="$base-$n.out"; done
   cp "$STATE/claude.out" "$dest" 2>/dev/null
 }
-────────────────────────────────────────────────────────────────────────────
+
 SESSION=""
 run_claude() {
   local prompt="$1" resume="${2:-}" out remaining rc cpid
