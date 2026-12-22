@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Stub curl: logs argv and prints $CURL_OUT.
+printf '%s\n' "curl $*" >>"${STUB_LOG:-/dev/null}"
+printf '%s\n' "${CURL_OUT:-}"
+exit "${CURL_RC:-0}"

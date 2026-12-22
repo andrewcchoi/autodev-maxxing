@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Stub gh: logs argv to $STUB_LOG and saves each `issue comment --body` to comment.<n> beside it.
+printf '%s\n' "gh $*" >>"${STUB_LOG:-/dev/null}"
+if [[ "${GH_FAIL:-0}" == 1 ]]; then echo "gh: stub failure" >&2; exit 1; fi
+if [[ "${1:-} ${2:-}" == "issue comment" && -n "${STUB_LOG:-}" ]]; then
+  dir=${STUB_LOG%/*}
+  while (( $# )); do
+    if [[ "$1" == --body ]]; then
+      n=$(find "$dir" -maxdepth 1 -name 'comment.*' | wc -l)
+      printf '%s' "$2" >"$dir/comment.$((n + 1))"
+    fi
+    shift
+  done
+fi
+exit 0

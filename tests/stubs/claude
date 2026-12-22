@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Stub claude: --version prints a fixed version; -p prints $CLAUDE_OUT (a JSON line) and exits $CLAUDE_RC.
+printf '%s\n' "claude $*" >>"${STUB_LOG:-/dev/null}"
+if [[ "${1:-}" == --version ]]; then echo "9.9.9 (Claude Code)"; exit 0; fi
+default='{"type":"result","is_error":false,"total_cost_usd":0.5,"session_id":"s1","result":"ok"}'
+printf '%s\n' "${CLAUDE_OUT:-$default}"
+exit "${CLAUDE_RC:-0}"
